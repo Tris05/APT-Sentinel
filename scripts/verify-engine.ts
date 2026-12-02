@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { compileElkToSigma, compileSigmaToElk, validateElkQuery, validateSigmaYaml } from "../lib/sigma-converter"
-import { evaluateRuleAgainstEvent, getSampleTelemetryBatch } from "../lib/detection-engine"
+import { evaluateRuleAgainstEvent } from "../lib/detection-engine"
+import { testTelemetryEvents } from "./test-fixtures"
 import { generateRagExplanation } from "../lib/rag-explainer"
 import { hashPassword, verifyPassword } from "../lib/password"
 import { signSessionToken, verifySessionToken } from "../lib/session"
@@ -75,7 +76,7 @@ level: high`
     updatedAt: new Date().toISOString(),
   }
 
-  const batch = getSampleTelemetryBatch()
+  const batch = testTelemetryEvents
   const evalMatch = evaluateRuleAgainstEvent(testRule, batch[0], [])
   assert.equal(evalMatch.matched, true)
   assert.ok(evalMatch.confidence >= 70)

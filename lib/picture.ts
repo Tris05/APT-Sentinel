@@ -12,6 +12,7 @@ export interface SentinelPicture {
   intelIndicators: number
   emails: number
   byStatus: PictureBucket[]
+  byAttack: PictureBucket[]
   byPhase: PictureBucket[]
   byDay: PictureBucket[]
   byConfidence: PictureBucket[]
@@ -37,10 +38,11 @@ function confidenceBand(value: number) {
 
 export function pictureFromDetections(detections: DetectionRecord[]): Pick<
   SentinelPicture,
-  "byStatus" | "byPhase" | "byDay" | "byConfidence"
+  "byStatus" | "byAttack" | "byPhase" | "byDay" | "byConfidence"
 > {
   return {
     byStatus: countBy(detections.map((d) => d.status)),
+    byAttack: countBy(detections.map((d) => d.aptId || d.attackName || "Unattributed")),
     byPhase: countBy(detections.map((d) => d.phase || "Unassigned")),
     byDay: countBy(
       detections

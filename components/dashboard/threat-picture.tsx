@@ -1,122 +1,138 @@
 "use client"
 
-import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts"
-import { ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart"
 import type { PictureBucket } from "@/lib/picture"
+import type { ReactNode } from "react"
 
-const chartConfig = {
-  count: { label: "Detections", color: "var(--chart-1)" },
-}
-
-function EmptyPicture({ label }: { label: string }) {
+function EmptyState({ children }: { children: string }) {
   return (
-    <div className="flex h-48 items-center justify-center rounded-md border border-dashed border-border px-4 text-center text-sm text-muted-foreground">
-      {label}
+    <div className="flex min-h-36 items-center justify-center rounded-md border border-dashed border-border px-5 text-center text-sm text-muted-foreground">
+      {children}
     </div>
   )
 }
 
-function Bars({
-  data,
-  layout,
+function RankedBars({
+  rows,
+  empty,
 }: {
-  data: PictureBucket[]
-  layout: "horizontal" | "vertical"
+  rows: PictureBucket[]
+  empty: string
 }) {
-  if (data.length === 0) return null
-  const vertical = layout === "vertical"
+  if (!rows.length) return <EmptyState>{empty}</EmptyState>
+  const max = Math.max(...rows.map((row) => row.count), 1)
   return (
-    <ChartContainer config={chartConfig} className="aspect-auto h-56 w-full">
-      <BarChart
-        data={data}
-        layout={vertical ? "vertical" : "horizontal"}
-        margin={{ left: 4, right: 8, top: 8, bottom: 0 }}
-      >
-        <CartesianGrid vertical={!vertical} horizontal={vertical} stroke="var(--border)" />
-        {vertical ? (
-          <>
-            <XAxis type="number" allowDecimals={false} tickLine={false} axisLine={false} />
-            <YAxis
-              type="category"
-              dataKey="label"
-              width={128}
-              tickLine={false}
-              axisLine={false}
-            />
-          </>
-        ) : (
-          <XAxis dataKey="label" tickLine={false} axisLine={false} />
-        )}
-        <ChartTooltip content={<ChartTooltipContent />} />
-        <Bar dataKey="count" fill="var(--color-count)" radius={2} maxBarSize={28} />
-      </BarChart>
-    </ChartContainer>
+    <div className="mt-5 space-y-4" role="list">
+      {rows.slice(0, 8).map((row) => (
+        <div key={row.label} role="listitem" className="grid grid-cols-[minmax(105px,1fr)_minmax(80px,2fr)_32px] items-center gap-3 text-xs">
+          <span className="truncate text-muted-foreground" title={row.label}>{row.label}</span>
+          <div
+            className="h-2 overflow-hidden rounded-sm bg-secondary"
+            role="meter"
+            aria-label={`${row.label}: ${row.count} detections`}
+            aria-valuemin={0}
+            aria-valuemax={max}
+            aria-valuenow={row.count}
+          >
+            <div className="chart-reveal h-full rounded-sm bg-primary" style={{ width: `${Math.max(4, (row.count / max) * 100)}%` }} />
+          </div>
+          <span className="text-right font-mono tabular-nums text-foreground">{row.count}</span>
+        </div>
+      ))}
+      <p className="pt-1 text-[11px] text-muted-foreground">Detection count · top {Math.min(rows.length, 8)} groups</p>
+    </div>
+  )
+}
+
+function Timeline({ rows }: { rows: PictureBucket[] }) {
+  if (!rows.length) return <EmptyState>No dated detections are available yet.</EmptyState>
+  const visible = rows.slice(-14)
+  const max = Math.max(...visible.map((row) => row.count), 1)
+  return (
+    <div className="mt-4">
+      <div className="mb-2 flex items-center justify-between text-[11px] text-muted-foreground">
+        <span>Daily detections</span><span>Most recent {visible.length} days with activity</span>
+      </div>
+      <div className="max-h-60 space-y-2 overflow-y-auto pr-1">
+        {visible.map((row) => (
+          <div key={row.label} className="grid grid-cols-[92px_1fr_32px] items-center gap-3 text-xs">
+            <time dateTime={row.label} className="font-mono text-muted-foreground">{row.label}</time>
+            <div className="h-2 rounded-sm bg-secondary" role="meter" aria-label={`${row.label}: ${row.count} detections`} aria-valuemin={0} aria-valuemax={max} aria-valuenow={row.count}>
+              <div className="h-full rounded-sm bg-primary" style={{ width: `${Math.max(4, (row.count / max) * 100)}%` }} />
+            </div>
+            <span className="text-right font-mono tabular-nums">{row.count}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function SummaryList({ rows, empty }: { rows: PictureBucket[]; empty: string }) {
+  if (!rows.length) return <EmptyState>{empty}</EmptyState>
+  return (
+    <ul className="mt-4 divide-y divide-border">
+      {rows.map((row) => (
+        <li key={row.label} className="flex items-center justify-between gap-4 py-3 text-sm">
+          <span className="text-muted-foreground">{row.label}</span>
+          <span className="font-mono tabular-nums">{row.count}</span>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+function Panel({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <article className="lift rounded-lg border bg-card p-5">
+      <h4 className="text-sm font-medium">{title}</h4>
+      {children}
+    </article>
   )
 }
 
 export function ThreatPicture({
-  byPhase,
-  byDay,
-  byConfidence,
-  byStatus,
+  byAttack = [],
+  byPhase = [],
+  byDay = [],
+  byConfidence = [],
+  byStatus = [],
 }: {
+  byAttack?: PictureBucket[]
   byPhase?: PictureBucket[]
   byDay?: PictureBucket[]
   byConfidence?: PictureBucket[]
   byStatus?: PictureBucket[]
 }) {
-  byPhase ??= []
-  byDay ??= []
-  byConfidence ??= []
-  byStatus ??= []
-  const hasRows = byPhase.length + byDay.length + byConfidence.length + byStatus.length > 0
+  const total = byStatus.reduce((sum, row) => sum + row.count, 0)
   return (
     <section className="space-y-4">
-      <div>
-        <h3 className="text-lg">Detection picture</h3>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Counts taken from detections stored on this deployment.
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h3 className="text-lg">Detection overview</h3>
+          <p className="mt-1 text-sm text-muted-foreground">Attack attribution, lifecycle coverage, and daily alert volume from recorded detections.</p>
+        </div>
+        <div className="rounded-md border border-border bg-card px-3 py-2 text-right">
+          <div className="font-mono text-xl tabular-nums">{total}</div>
+          <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Total detections</div>
+        </div>
       </div>
-      {!hasRows ? (
-        <EmptyPicture label="No detections are stored yet. Ingest telemetry to draw this picture." />
+      {total === 0 ? (
+        <EmptyState>Detection visualizations will populate when telemetry produces recorded alerts.</EmptyState>
       ) : (
         <div className="grid gap-4 lg:grid-cols-2 animate-rise">
-          <article className="lift rounded-lg border bg-card p-4">
-            <h4 className="text-sm font-medium">Detections by phase</h4>
-            {byPhase.length === 0 ? (
-              <EmptyPicture label="No phase is recorded on the stored detections." />
-            ) : (
-              <Bars data={byPhase} layout="vertical" />
-            )}
-          </article>
-          <article className="lift rounded-lg border bg-card p-4">
-            <h4 className="text-sm font-medium">Detections by day</h4>
-            {byDay.length === 0 ? (
-              <EmptyPicture label="Stored detections have no timestamps." />
-            ) : (
-              <Bars data={byDay} layout="horizontal" />
-            )}
-          </article>
-          <article className="lift rounded-lg border bg-card p-4">
-            <h4 className="text-sm font-medium">Confidence bands</h4>
-            {byConfidence.length === 0 ? (
-              <EmptyPicture label="No confidence scores are stored." />
-            ) : (
-              <Bars data={byConfidence} layout="horizontal" />
-            )}
-          </article>
-          <article className="lift rounded-lg border bg-card p-4">
-            <h4 className="text-sm font-medium">Triage status</h4>
-            <ul className="mt-4 space-y-3">
-              {byStatus.map((row) => (
-                <li key={row.label} className="flex items-center justify-between gap-4 text-sm">
-                  <span>{row.label}</span>
-                  <span className="font-mono tabular-nums text-foreground">{row.count}</span>
-                </li>
-              ))}
-            </ul>
-          </article>
+          <Panel title="Detections by attack group">
+            <RankedBars rows={byAttack} empty="Attack groups will appear when alerts include attribution." />
+          </Panel>
+          <Panel title="Detections across lifecycle stages">
+            <RankedBars rows={byPhase} empty="Lifecycle stages will appear when alerts include phase attribution." />
+          </Panel>
+          <Panel title="Alert volume over time"><Timeline rows={byDay} /></Panel>
+          <Panel title="Triage status">
+            <SummaryList rows={byStatus} empty="No triage statuses are recorded yet." />
+          </Panel>
+          <Panel title="Confidence distribution">
+            <RankedBars rows={byConfidence} empty="Confidence scores will appear with recorded alerts." />
+          </Panel>
         </div>
       )}
     </section>

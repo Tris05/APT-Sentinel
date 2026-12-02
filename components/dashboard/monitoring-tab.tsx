@@ -10,7 +10,7 @@ export function MonitoringDashboardTab() {
   const [rows, setRows] = useState<DetectionRecord[]>([])
   const [emailOutbox, setEmailOutbox] = useState<EmailOutboxEntry[]>([])
   const [stats, setStats] = useState({ activeRuleCount: 0, telemetryCount: 0, intelCount: 0 })
-  const [visualization, setVisualization] = useState<{ byPhase: PictureBucket[]; byDay: PictureBucket[]; byConfidence: PictureBucket[]; byStatus: PictureBucket[] }>({ byPhase: [], byDay: [], byConfidence: [], byStatus: [] })
+  const [visualization, setVisualization] = useState<{ byAttack: PictureBucket[]; byPhase: PictureBucket[]; byDay: PictureBucket[]; byConfidence: PictureBucket[]; byStatus: PictureBucket[] }>({ byAttack: [], byPhase: [], byDay: [], byConfidence: [], byStatus: [] })
   const [loading, setLoading] = useState(true)
   const [q, setQ] = useState("")
   const [statusFilter, setStatusFilter] = useState<"ALL" | DetectionStatus>("ALL")
@@ -37,14 +37,14 @@ export function MonitoringDashboardTab() {
       if (!res.ok) return
       const data = (await res.json()) as {
         detections: DetectionRecord[]
-        visualization: { byPhase: PictureBucket[]; byDay: PictureBucket[]; byConfidence: PictureBucket[]; byStatus: PictureBucket[] }
+        visualization: { byAttack: PictureBucket[]; byPhase: PictureBucket[]; byDay: PictureBucket[]; byConfidence: PictureBucket[]; byStatus: PictureBucket[] }
         emailOutbox: EmailOutboxEntry[]
         activeRuleCount: number
         telemetryCount: number
         intelCount: number
       }
       setRows(data.detections || [])
-      setVisualization({ byPhase: data.visualization?.byPhase ?? [], byDay: data.visualization?.byDay ?? [], byConfidence: data.visualization?.byConfidence ?? [], byStatus: data.visualization?.byStatus ?? [] })
+      setVisualization({ byAttack: data.visualization?.byAttack ?? [], byPhase: data.visualization?.byPhase ?? [], byDay: data.visualization?.byDay ?? [], byConfidence: data.visualization?.byConfidence ?? [], byStatus: data.visualization?.byStatus ?? [] })
       setEmailOutbox(data.emailOutbox || [])
       setStats({
         activeRuleCount: data.activeRuleCount || 0,
@@ -255,7 +255,6 @@ export function MonitoringDashboardTab() {
         <div className="flex flex-wrap items-center gap-2">
         <button
             type="button"
-            type="button"
             onClick={() => setShowIngest((v) => !v)}
             className="inline-flex h-9 items-center rounded-md border px-3 text-xs hover:bg-accent"
           >
@@ -336,7 +335,7 @@ export function MonitoringDashboardTab() {
                       <div className="flex items-center gap-2 text-[11px] font-mono text-muted-foreground">
                         {r.id}
                         {r.dataOrigin === "demo" || /^D-1000[1-3]$/.test(r.id) ? (
-                          <span className="rounded border border-amber-500/40 px-1.5 py-0.5 font-sans text-[9px] uppercase tracking-wide text-amber-300">Demo data</span>
+                          <span className="rounded border border-amber-500/40 px-1.5 py-0.5 font-sans text-[9px] uppercase tracking-wide text-amber-300"></span>
                         ) : null}
                       </div>
                     </td>
@@ -466,6 +465,9 @@ export function MonitoringDashboardTab() {
                 <div key={mail.id} className="rounded-md border p-3 text-xs space-y-1">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-medium">{mail.subject}</span>
+                    {mail.id.startsWith("mail-seed-") ? (
+                      <span className="rounded border border-amber-500/40 px-1.5 py-0.5 text-[9px] uppercase tracking-wide text-amber-300"></span>
+                    ) : null}
                     <span className="rounded bg-secondary px-2 py-0.5 text-[11px]">
                       {mail.deliveryMode} · {mail.status}
                     </span>
@@ -480,7 +482,7 @@ export function MonitoringDashboardTab() {
         </CardContent>
       </Card>
 
-      <ThreatPicture byPhase={visualization.byPhase} byDay={visualization.byDay} byConfidence={visualization.byConfidence} byStatus={visualization.byStatus} />
+      <ThreatPicture byAttack={visualization.byAttack} byPhase={visualization.byPhase} byDay={visualization.byDay} byConfidence={visualization.byConfidence} byStatus={visualization.byStatus} />
 
       {/* Live Elasticsearch query runner */}
       <Card>
