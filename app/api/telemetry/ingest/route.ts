@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server"
 import { requireApiSession } from "@/lib/auth-server"
-import { evaluateRuleAgainstEvent, getSampleTelemetryBatch } from "@/lib/detection-engine"
+import { evaluateRuleAgainstEvent } from "@/lib/detection-engine"
 import { dispatchAlertEmail } from "@/lib/email"
 import { generateRagExplanation } from "@/lib/rag-explainer"
 import { appendSyncLog, readStore, updateStore } from "@/lib/store"
@@ -12,20 +12,15 @@ export async function POST(request: Request) {
 
   try {
     const body = (await request.json()) as {
-      useSampleBatch?: boolean
       events?: Partial<TelemetryEvent>[]
       autoEmailThreshold?: number
     }
 
-    const rawEvents = body.useSampleBatch
-      ? getSampleTelemetryBatch()
-      : Array.isArray(body.events)
-        ? body.events
-        : []
+    const rawEvents = Array.isArray(body.events) ? body.events : []
 
     if (rawEvents.length === 0) {
       return NextResponse.json(
-        { error: "Provide telemetry events array or set useSampleBatch: true." },
+        { error: "Provide one or more real telemetry events in the events array." },
         { status: 400 },
       )
     }
@@ -88,6 +83,7 @@ export async function POST(request: Request) {
         const now = new Date().toISOString()
         const detection: DetectionRecord = {
           id: `D-${Math.floor(10000 + Math.random() * 89999)}`,
+          dataOrigin: "live",
           ruleId: rule.id,
           attackName: rule.aptId ? rule.aptId.toUpperCase() : rule.title,
           aptId: rule.aptId || undefined,

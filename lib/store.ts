@@ -1,6 +1,6 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import path from "node:path"
-import { aptRules, detectionData, phases, type AptId } from "./data"
+import { aptRules, phases, type AptId } from "./data"
 import { hashPassword } from "./password"
 import { extractMitreTechniquesFromText } from "./sigma-converter"
 import type { DetectionRecord, SentinelStoreData, StoredRule, SyncLogEntry } from "./types"
@@ -59,42 +59,6 @@ function buildInitialStore(): SentinelStoreData {
     })
   }
 
-  const detections: DetectionRecord[] = detectionData.map((d) => ({
-    id: d.id,
-    ruleId:
-      d.attackName === "APT29"
-        ? "builtin-apt-apt29-3"
-        : d.attackName === "APT28"
-          ? "builtin-apt-apt28-2"
-          : "builtin-apt-volt-typhoon-2",
-    attackName: d.attackName,
-    aptId:
-      d.attackName === "APT29"
-        ? "apt29"
-        : d.attackName === "APT28"
-          ? "apt28"
-          : "volt-typhoon",
-    phase: d.phase,
-    deviceId: d.deviceId,
-    confidence: d.confidence,
-    summary: d.summary,
-    ragMode: "local-rag",
-    ragCitations: [
-      {
-        sourceType: "apt_profile",
-        label: `Baseline Profile: ${d.attackName}`,
-        excerpt: d.summary,
-        score: 0.9,
-      },
-    ],
-    matchedClauses: [],
-    status: d.status,
-    emailSent: d.emailSent,
-    emailOutboxId: d.emailSent ? "mail-seed-10001" : undefined,
-    createdAt: now,
-    updatedAt: now,
-  }))
-
   return {
     version: 1,
     users: [
@@ -116,31 +80,20 @@ function buildInitialStore(): SentinelStoreData {
       },
     ],
     rules,
-    detections,
+    detections: [],
     telemetryEvents: [],
     intelIndicators: [],
     syncLogs: [
       {
         id: "log-init-1",
         category: "detection",
-        message: `Initialized APT Sentinel store with ${rules.length} built-in detection rules and ${detections.length} baseline detections.`,
+        message: `Initialized APT Sentinel store with ${rules.length} built-in detection rules. No detections have been ingested yet.`,
         status: "info",
         timestamp: now,
       },
     ],
     feedback: [],
-    emailOutbox: [
-      {
-        id: "mail-seed-10001",
-        detectionId: "D-10001",
-        to: "soc-triage@apt-sentinel.local",
-        subject: "[APT Sentinel][92% Confidence] APT29 (Execution) on WIN-DC001",
-        body: "Baseline alert notification for D-10001: Credential theft via LSASS dump detected.",
-        deliveryMode: "local-outbox",
-        status: "queued",
-        sentAt: now,
-      },
-    ],
+    emailOutbox: [],
   }
 }
 

@@ -580,51 +580,6 @@ export const dataSources = {
   ],
 }
 
-// Monitoring dashboard detection dataset
-export type Detection = {
-  id: string
-  attackName: string
-  phase: string
-  deviceId: string
-  confidence: number
-  summary: string
-  status: "Active" | "Resolved"
-  emailSent: boolean
-}
-
-export const detectionData: Detection[] = [
-  {
-    id: "D-10001",
-    attackName: "APT29",
-    phase: "Execution",
-    deviceId: "WIN-DC001",
-    confidence: 92,
-    summary: "Credential theft via LSASS dump detected",
-    status: "Active",
-    emailSent: true,
-  },
-  {
-    id: "D-10002",
-    attackName: "APT28",
-    phase: "Lateral Movement",
-    deviceId: "SRV-FILE01",
-    confidence: 87,
-    summary: "PsExec service creation observed between hosts",
-    status: "Active",
-    emailSent: false,
-  },
-  {
-    id: "D-10003",
-    attackName: "Volt Typhoon",
-    phase: "Discovery",
-    deviceId: "OT-HMI-02",
-    confidence: 78,
-    summary: "Recursive PowerShell directory discovery across drives",
-    status: "Active",
-    emailSent: false,
-  },
-]
-
 // Utility for phase/apt resolution
 export const phaseSlugToTitle: Record<PhaseId, string> = phases.reduce(
   (acc, p) => {

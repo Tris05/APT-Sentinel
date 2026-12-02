@@ -1,28 +1,16 @@
 "use client"
 
 import { Fragment, useCallback, useEffect, useState } from "react"
-import { AspectRatio } from "@/components/ui/aspect-ratio"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { ThreatPicture } from "@/components/dashboard/threat-picture"
+import type { PictureBucket } from "@/lib/picture"
 import type { DetectionRecord, DetectionStatus, EmailOutboxEntry } from "@/lib/types"
-
-const DEFAULT_TELEMETRY_JSON = JSON.stringify(
-  {
-    category: "process",
-    deviceId: "WIN-FINANCE-07",
-    userId: "a.patel",
-    eventCode: 1,
-    processName: "powershell.exe",
-    parentProcessName: "winword.exe",
-    commandLine: "powershell.exe -EncodedCommand SQBFAFgAIABoAHQAdABwADoALwAvAG0AYQBsAGkAYwBpAG8AdQBzAC4AbgBlAHQ=",
-  },
-  null,
-  2,
-)
 
 export function MonitoringDashboardTab() {
   const [rows, setRows] = useState<DetectionRecord[]>([])
   const [emailOutbox, setEmailOutbox] = useState<EmailOutboxEntry[]>([])
   const [stats, setStats] = useState({ activeRuleCount: 0, telemetryCount: 0, intelCount: 0 })
+  const [visualization, setVisualization] = useState<{ byPhase: PictureBucket[]; byDay: PictureBucket[]; byConfidence: PictureBucket[]; byStatus: PictureBucket[] }>({ byPhase: [], byDay: [], byConfidence: [], byStatus: [] })
   const [loading, setLoading] = useState(true)
   const [q, setQ] = useState("")
   const [statusFilter, setStatusFilter] = useState<"ALL" | DetectionStatus>("ALL")
@@ -32,7 +20,7 @@ export function MonitoringDashboardTab() {
 
   // Telemetry ingestion state
   const [showIngest, setShowIngest] = useState(false)
-  const [customEventJson, setCustomEventJson] = useState(DEFAULT_TELEMETRY_JSON)
+  const [customEventJson, setCustomEventJson] = useState("")
   const [ingestStatus, setIngestStatus] = useState<string | null>(null)
   const [ingesting, setIngesting] = useState(false)
 
@@ -49,12 +37,14 @@ export function MonitoringDashboardTab() {
       if (!res.ok) return
       const data = (await res.json()) as {
         detections: DetectionRecord[]
+        visualization: { byPhase: PictureBucket[]; byDay: PictureBucket[]; byConfidence: PictureBucket[]; byStatus: PictureBucket[] }
         emailOutbox: EmailOutboxEntry[]
         activeRuleCount: number
         telemetryCount: number
         intelCount: number
       }
       setRows(data.detections || [])
+      setVisualization({ byPhase: data.visualization?.byPhase ?? [], byDay: data.visualization?.byDay ?? [], byConfidence: data.visualization?.byConfidence ?? [], byStatus: data.visualization?.byStatus ?? [] })
       setEmailOutbox(data.emailOutbox || [])
       setStats({
         activeRuleCount: data.activeRuleCount || 0,
@@ -111,15 +101,12 @@ export function MonitoringDashboardTab() {
     }
   }
 
-  async function ingestTelemetry(useSampleBatch: boolean) {
+  async function ingestTelemetry() {
     setIngesting(true)
     setIngestStatus(null)
     try {
-      let payload: Record<string, unknown> = { useSampleBatch: true }
-      if (!useSampleBatch) {
-        const parsed = JSON.parse(customEventJson)
-        payload = { events: Array.isArray(parsed) ? parsed : [parsed] }
-      }
+      const parsed = JSON.parse(customEventJson)
+      const payload = { events: Array.isArray(parsed) ? parsed : [parsed] }
       const res = await fetch("/api/telemetry/ingest", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -210,10 +197,10 @@ export function MonitoringDashboardTab() {
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 animate-rise">
       {/* Live metrics bar */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        <Card>
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 animate-rise">
+          <Card className="lift">
           <CardContent className="pt-4 pb-4">
             <div className="text-xs text-muted-foreground">Active Detections</div>
             <div className="text-2xl font-semibold mt-1">
@@ -244,7 +231,6 @@ export function MonitoringDashboardTab() {
       {/* Controls */}
       <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
-          <img src="/images/icons/realtime-monitoring-icon.jpg" alt="Monitoring" className="h-9 w-9 rounded" />
           <input
             type="search"
             aria-label="Filter detections by attack, phase, device, or summary"
@@ -267,15 +253,8 @@ export function MonitoringDashboardTab() {
           </select>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button
+        <button
             type="button"
-            onClick={() => ingestTelemetry(true)}
-            disabled={ingesting}
-            className="inline-flex h-9 items-center rounded-md bg-blue-600 px-3 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-          >
-            {ingesting ? "Scanning..." : "Run Sample Attack-Chain Scan"}
-          </button>
-          <button
             type="button"
             onClick={() => setShowIngest((v) => !v)}
             className="inline-flex h-9 items-center rounded-md border px-3 text-xs hover:bg-accent"
@@ -307,13 +286,15 @@ export function MonitoringDashboardTab() {
             <textarea
               value={customEventJson}
               onChange={(e) => setCustomEventJson(e.target.value)}
+              placeholder="Paste actual telemetry JSON from your log source."
+              aria-label="Telemetry event JSON"
               className="w-full min-h-[160px] rounded-md border bg-background p-3 font-mono text-xs"
             />
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => ingestTelemetry(false)}
-                disabled={ingesting}
+                onClick={ingestTelemetry}
+                disabled={ingesting || !customEventJson.trim()}
                 className="inline-flex h-9 items-center rounded-md bg-primary px-4 text-xs text-primary-foreground disabled:opacity-50"
               >
                 {ingesting ? "Evaluating..." : "Evaluate Telemetry"}
@@ -352,7 +333,12 @@ export function MonitoringDashboardTab() {
                   <tr className="border-b align-top">
                     <td className="py-2.5 px-3">
                       <div className="font-medium">{r.attackName}</div>
-                      <div className="text-[11px] font-mono text-muted-foreground">{r.id}</div>
+                      <div className="flex items-center gap-2 text-[11px] font-mono text-muted-foreground">
+                        {r.id}
+                        {r.dataOrigin === "demo" || /^D-1000[1-3]$/.test(r.id) ? (
+                          <span className="rounded border border-amber-500/40 px-1.5 py-0.5 font-sans text-[9px] uppercase tracking-wide text-amber-300">Demo data</span>
+                        ) : null}
+                      </div>
                     </td>
                     <td className="py-2.5 px-3">{r.phase}</td>
                     <td className="py-2.5 px-3 font-mono text-[12px]">{r.deviceId}</td>
@@ -364,7 +350,7 @@ export function MonitoringDashboardTab() {
                       <button
                         type="button"
                         onClick={() => setExpandedId(expandedId === r.id ? null : r.id)}
-                        className="mt-1 text-[11px] text-blue-500 hover:underline"
+            className="mt-1 text-[11px] text-primary transition-colors hover:text-foreground"
                       >
                         {expandedId === r.id
                           ? "Hide RAG Evidence"
@@ -494,10 +480,12 @@ export function MonitoringDashboardTab() {
         </CardContent>
       </Card>
 
-      {/* Live Elasticsearch Query Runner + Embedded Kibana Dashboard */}
+      <ThreatPicture byPhase={visualization.byPhase} byDay={visualization.byDay} byConfidence={visualization.byConfidence} byStatus={visualization.byStatus} />
+
+      {/* Live Elasticsearch query runner */}
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-base">Live Elasticsearch Query & Embedded Kibana Dashboard</CardTitle>
+          <CardTitle className="text-base">Live search</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="grid md:grid-cols-3 gap-3">
@@ -539,20 +527,6 @@ export function MonitoringDashboardTab() {
             </pre>
           )}
 
-          <div className="rounded-md border overflow-hidden bg-background">
-            <AspectRatio ratio={16 / 9}>
-              <iframe
-                src="https://7db7064c4c614f899901378eb377db34.us-central1.gcp.cloud.es.io/app/dashboards#/view/fa329375-a529-4ee8-ba71-c970199d57e9?embed=true&_g=%28refreshInterval%3A%28pause%3A%21f%2Cvalue%3A10000%29%2Ctime%3A%28from%3Anow-90d%2Fd%2Cto%3Anow%29%29&show-top-menu=true&show-query-input=true&show-time-filter=true"
-                width="100%"
-                height="100%"
-                loading="eager"
-                style={{ border: 0 }}
-              />
-            </AspectRatio>
-          </div>
-          <p className="text-xs text-muted-foreground">
-            If the Kibana iframe does not load due to Elastic Cloud authentication or CSP frame-ancestors, configure your live cluster in <code>.env.local</code> or use the Query ES tester above.
-          </p>
         </CardContent>
       </Card>
     </div>

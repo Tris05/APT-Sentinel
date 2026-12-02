@@ -26,7 +26,7 @@ export default function DashboardPage() {
         const data = (await res.json()) as { user: { email: string; name: string; role: string } }
         setUser(data.user)
       })
-      .catch(() => {})
+      .catch(() => { })
   }, [router])
 
   async function handleLogout() {
@@ -38,9 +38,9 @@ export default function DashboardPage() {
   const tabs = useMemo(
     () => [
       { key: "intro", label: "Introduction" },
+      { key: "monitor", label: "Monitoring Dashboard" },
       { key: "apts", label: "Top APT Attacks" },
       { key: "sources", label: "Data Sources" },
-      { key: "monitor", label: "Monitoring Dashboard" },
       { key: "auto", label: "Auto Rule Update" },
     ],
     [],
@@ -48,34 +48,33 @@ export default function DashboardPage() {
 
   return (
     <main className="min-h-dvh bg-background text-foreground">
-      <header className="sticky top-0 z-50 border-b border-border/40 bg-blue-700 text-white backdrop-blur supports-[backdrop-filter]:bg-blue-700/95">
-        <div className="mx-auto max-w-6xl px-6 py-4 flex flex-wrap items-center justify-between gap-3">
+      <header className="sticky top-0 z-50 border-b border-border bg-background/90 text-foreground backdrop-blur supports-[backdrop-filter]:bg-background/80">
+        <div className="mx-auto w-full px-6 py-4 flex flex-wrap items-center justify-between gap-3 xl:px-10">
           <div className="flex items-center gap-3">
-            <img src="/apt-sentinel-logo.jpg" alt="APT Sentinel" className="h-8 w-8 rounded-sm" />
+            <span aria-hidden className="h-7 w-[3px] bg-primary" />
             <Link
               href="/"
               aria-label="Back to home"
-              className="inline-flex h-8 items-center rounded-md px-3 text-xs bg-white/10 hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+              className="inline-flex h-8 items-center rounded-md px-3 text-xs border border-border hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
             >
               {"← Home"}
             </Link>
             <div className="flex flex-col">
               <h1 className="text-lg md:text-xl font-semibold tracking-tight">APT Sentinel</h1>
-              <span className="text-[11px] md:text-xs text-white/80">Threat Detection & Response Console</span>
+              <span className="text-[11px] md:text-xs text-muted-foreground">Threat detection and response</span>
             </div>
           </div>
 
           <nav className="flex items-center overflow-x-auto" role="tablist" aria-label="Dashboard sections">
-            <div className="flex items-center gap-1 rounded-full bg-white/10 p-1">
+            <div className="flex items-center gap-1 rounded-md border border-border bg-card p-1">
               {tabs.map((t) => (
                 <button
                   key={t.key}
                   onClick={() => setTab(t.key as TabKey)}
                   role="tab"
                   aria-selected={tab === t.key}
-                  className={`px-3 py-1.5 text-xs md:text-sm whitespace-nowrap rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white ${
-                    tab === t.key ? "bg-white text-blue-700" : "text-white/85 hover:text-white"
-                  }`}
+                  className={`px-3 py-1.5 text-xs md:text-sm whitespace-nowrap rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white ${tab === t.key ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
+                    }`}
                 >
                   {t.label}
                 </button>
@@ -85,14 +84,14 @@ export default function DashboardPage() {
 
           <div className="flex items-center gap-2 text-xs">
             {user && (
-              <span className="hidden sm:inline text-white/85">
+              <span className="hidden sm:inline text-muted-foreground">
                 {user.name} ({user.role})
               </span>
             )}
             <button
               type="button"
               onClick={handleLogout}
-              className="inline-flex h-8 items-center rounded-md bg-white/15 px-3 hover:bg-white/25"
+              className="inline-flex h-8 items-center rounded-md border border-border px-3 hover:bg-secondary"
             >
               Sign Out
             </button>
@@ -100,7 +99,7 @@ export default function DashboardPage() {
         </div>
       </header>
 
-      <section className="mx-auto max-w-6xl px-6 py-8">
+      <section key={tab} className="mx-auto w-full px-6 py-8 xl:px-10 2xl:px-14 animate-rise">
         <div className="mb-6">
           <h2 className="text-balance text-xl md:text-2xl font-semibold">
             {tab === "intro" && "Introduction"}
@@ -130,11 +129,11 @@ export default function DashboardPage() {
 
 function TopAptsTab() {
   const cards = [
-    { id: "apt29", title: aptRules.apt29.name, img: "/images/apt-logos/apt29.jpg" },
-    { id: "apt28", title: aptRules.apt28.name, img: "/images/apt-logos/apt28.jpg" },
-    { id: "apt10", title: aptRules.apt10.name, img: "/images/apt-logos/apt10.jpg" },
-    { id: "volt-typhoon", title: aptRules["volt-typhoon"].name, img: "/images/apt-logos/volt-typhoon.jpg" },
-    { id: "oilrig", title: aptRules.oilrig.name, img: "/images/apt-logos/oilrig.jpg" },
+    { id: "apt29", title: aptRules.apt29.name },
+    { id: "apt28", title: aptRules.apt28.name },
+    { id: "apt10", title: aptRules.apt10.name },
+    { id: "volt-typhoon", title: aptRules["volt-typhoon"].name },
+    { id: "oilrig", title: aptRules.oilrig.name },
   ] as const
 
   return (
@@ -144,16 +143,12 @@ function TopAptsTab() {
         {cards.map((c) => (
           <Card
             key={c.id}
-            className="border border-blue-100/60 hover:border-blue-200 shadow-sm transition-colors"
+            className="lift border-border hover:border-primary/50"
           >
             <CardHeader className="pb-2">
               <div className="flex items-start justify-between gap-4">
                 <div className="flex items-center gap-2">
-                  <img
-                    src={c.img || "/placeholder.svg?height=28&width=28&query=apt%20logo"}
-                    alt={`${c.title} mark`}
-                    className="h-7 w-7 rounded-sm object-cover ring-1 ring-blue-200"
-                  />
+                  <span className="h-2 w-2 rounded-full bg-primary" aria-hidden />
                   <CardTitle className="text-base text-foreground">{c.title}</CardTitle>
                 </div>
               </div>
@@ -161,7 +156,7 @@ function TopAptsTab() {
             <CardContent className="mt-1 flex items-center gap-3">
               <Link
                 href={`/rules/${c.id}`}
-                className="inline-flex h-9 items-center rounded-md bg-blue-600 px-3 text-xs text-white hover:bg-blue-700"
+                className="inline-flex h-9 items-center rounded-md bg-primary px-3 text-xs text-primary-foreground hover:opacity-90"
               >
                 Get Rules
               </Link>

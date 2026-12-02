@@ -4,28 +4,6 @@ import { useCallback, useEffect, useState } from "react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import type { FeedbackEntry, IntelIndicator, StoredRule, SyncLogEntry } from "@/lib/types"
 
-const DEFAULT_SIGMA_SAMPLE = `title: Suspicious PowerShell Encoded Command
-id: 12345678-1234-1234-1234-123456789012
-status: test
-description: Detects PowerShell encoded command execution
-author: APT Sentinel
-tags:
-  - attack.execution
-  - attack.t1059.001
-logsource:
-  category: process_creation
-  product: windows
-detection:
-  selection:
-    Image|endswith: '\\powershell.exe'
-    CommandLine|contains:
-      - '-EncodedCommand'
-      - '-enc'
-  filter:
-    User: 'SYSTEM'
-  condition: selection and not filter
-level: high`
-
 export function AutoRuleUpdateTab() {
   const [rules, setRules] = useState<StoredRule[]>([])
   const [syncLog, setSyncLog] = useState<SyncLogEntry[]>([])
@@ -54,7 +32,7 @@ export function AutoRuleUpdateTab() {
 
   // Bidirectional Sigma <-> ELK converter
   const [showConverter, setShowConverter] = useState(true)
-  const [sigmaRule, setSigmaRule] = useState(DEFAULT_SIGMA_SAMPLE)
+  const [sigmaRule, setSigmaRule] = useState("")
   const [elkQuery, setElkQuery] = useState("")
   const [converterError, setConverterError] = useState<string | null>(null)
   const [converting, setConverting] = useState(false)

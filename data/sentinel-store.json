@@ -404,10 +404,10 @@
       "mitreTechniques": [
         "T1059.001"
       ],
-      "confidenceModifier": 0,
+      "confidenceModifier": 1,
       "author": "APT Sentinel Core",
       "createdAt": "2026-11-30T18:54:15.110Z",
-      "updatedAt": "2026-11-30T18:54:15.110Z"
+      "updatedAt": "2026-12-02T14:06:21.069Z"
     },
     {
       "id": "builtin-apt-apt29-4",
@@ -664,11 +664,12 @@
         }
       ],
       "matchedClauses": [],
-      "status": "Active",
+      "status": "Resolved",
       "emailSent": true,
       "emailOutboxId": "mail-seed-10001",
       "createdAt": "2026-11-30T18:54:15.110Z",
-      "updatedAt": "2026-11-30T18:54:15.110Z"
+      "updatedAt": "2026-12-02T14:06:21.069Z",
+      "resolvedBy": "analyst@apt-sentinel.local"
     },
     {
       "id": "D-10002",
@@ -722,6 +723,14 @@
   "telemetryEvents": [],
   "intelIndicators": [],
   "syncLogs": [
+    {
+      "id": "log-2c6ef54f",
+      "timestamp": "2026-12-02T14:06:21.070Z",
+      "category": "detection",
+      "message": "Detection D-10001 marked as \"Resolved\" by analyst@apt-sentinel.local.",
+      "status": "success",
+      "actor": "analyst@apt-sentinel.local"
+    },
     {
       "id": "log-init-1",
       "category": "detection",

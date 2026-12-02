@@ -54,6 +54,7 @@ export interface RagCitation {
 
 export interface DetectionRecord {
   id: string
+  dataOrigin?: "live" | "demo"
   ruleId: string
   attackName: string
   aptId?: AptId
