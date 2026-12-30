@@ -1,315 +1,359 @@
+import { ipInCidr, parseQuery, type EventQuery, type Expr, type Literal, type Query, type SequenceQuery } from "./eql"
+import { isKnownField, readField } from "./fields"
 import type { IntelIndicator, StoredRule, TelemetryEvent } from "./types"
 
-function getEventField(event: TelemetryEvent, field: string): unknown {
-  const f = field.toLowerCase()
-  switch (f) {
-    case "event.code":
-      return event.eventCode
-    case "event.provider":
-      return event.eventProvider
-    case "event.action":
-      return event.eventAction
-    case "event.type":
-      return event.category === "network" ? "connection" : event.eventAction || event.category
-    case "process.name":
-      return event.processName
-    case "process.executable":
-      return event.imagePath || event.processName
-    case "process.parent.name":
-    case "parent.process.name":
-    case "process.parent_name":
-      return event.parentProcessName
-    case "process.command_line":
-      return event.commandLine
-    case "user.id":
-    case "user.name":
-    case "winlog.event_data.targetusername":
-      return event.userId
-    case "source.ip":
-      return event.sourceIp
-    case "destination.ip":
-      return event.destinationIp
-    case "destination.domain":
-      return event.destinationDomain
-    case "destination.port":
-      return event.destinationPort
-    case "source.internal":
-      return event.sourceInternal
-    case "destination.internal":
-      return event.destinationInternal
-    case "bytes_out":
-      return event.bytesOut
-    case "bytes_in":
-      return event.bytesIn
-    case "registry.path":
-    case "targetobject":
-      return event.registryPath
-    case "registry.value_data":
-    case "registry.data.strings":
-      return event.registryValueData
-    case "registry.action":
-      return event.registryAction
-    case "file.name":
-      return event.fileName
-    case "file.path":
-      return event.filePath
-    case "file.extension":
-      return event.fileExtension
-    case "attachment.name":
-      return event.attachmentName
-    case "attachment.macro_enabled":
-      return event.macroEnabled
-    case "winlog.event_data.logontype":
-      return event.logonType
-    case "winlog.event_data.taskname":
-      return event.taskName
-    case "winlog.event_data.imagepath":
-    case "image":
-      return event.imagePath || event.processName
-    case "message":
-    case "powershell.file.script_block_text":
-      return event.message || event.commandLine
-    case "host.id":
-      return event.deviceId
+type Scalar = string | number | boolean
+
+export interface EvaluationResult {
+  matched: boolean
+  confidence: number
+  matchedClauses: string[]
+  matchedIntel: IntelIndicator[]
+  /** Events that satisfied the rule. More than one for sequences. */
+  eventIds: string[]
+}
+
+const NO_MATCH: EvaluationResult = {
+  matched: false,
+  confidence: 0,
+  matchedClauses: [],
+  matchedIntel: [],
+  eventIds: [],
+}
+
+const HEADER_CATEGORIES: Record<string, string[]> = {
+  sysmon: ["process", "registry", "network", "file", "dns", "library"],
+  security: ["authentication", "process"],
+}
+
+function categoryMatches(header: string, event: TelemetryEvent): boolean {
+  return header === "any" || header === event.category || Boolean(HEADER_CATEGORIES[header]?.includes(event.category))
+}
+
+const patternCache = new Map<string, RegExp>()
+
+function cachedRegex(key: string, build: () => RegExp): RegExp {
+  let regex = patternCache.get(key)
+  if (!regex) {
+    if (patternCache.size > 5000) patternCache.clear()
+    regex = build()
+    patternCache.set(key, regex)
+  }
+  return regex
+}
+
+function wildcardRegex(pattern: string): RegExp {
+  return cachedRegex(`w:${pattern}`, () => {
+    const body = pattern
+      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+      .replace(/\*+/g, "[\\s\\S]*")
+      .replace(/\?/g, "[\\s\\S]")
+    return new RegExp(`^${body}$`, "i")
+  })
+}
+
+function equals(actual: Scalar, expected: Scalar): boolean {
+  if (typeof expected === "number") return typeof actual !== "boolean" && Number(actual) === expected
+  return String(actual).toLowerCase() === String(expected).toLowerCase()
+}
+
+/** `:` accepts wildcards. Without one it matches anywhere in the value. */
+function looselyMatches(actual: Scalar, expected: Scalar): boolean {
+  if (typeof expected !== "string") return equals(actual, expected)
+  if (/[*?]/.test(expected)) return wildcardRegex(expected).test(String(actual))
+  return String(actual).toLowerCase().includes(expected.toLowerCase())
+}
+
+function resolveLiteral(literal: Literal, event: TelemetryEvent): Scalar[] {
+  if (literal.kind === "null") return []
+  if (literal.kind !== "field") return [literal.value]
+  const values = readField(event, literal.name)
+  // Outside of quotes, `process.name : powershell.exe` is a value, not a field.
+  return values.length > 0 || isKnownField(literal.name) ? values : [literal.name]
+}
+
+function describe(expr: Expr): string {
+  switch (expr.type) {
+    case "and":
+    case "or":
+      return `(${expr.items.map(describe).join(` ${expr.type} `)})`
+    case "not":
+      return `not ${describe(expr.item)}`
+    case "scoped":
+      return `${expr.category} where ${describe(expr.item)}`
     default:
-      return event.raw?.[field]
+      return expr.text
   }
 }
 
-function wildcardToRegex(pattern: string): RegExp {
-  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")
-  return new RegExp(`^${escaped}$`, "i")
-}
-
-function matchesPattern(actual: unknown, pattern: string, exact = false): boolean {
-  if (actual === undefined || actual === null) return false
-  const actualStr = String(actual)
-  if (!exact && pattern.includes("*")) {
-    return wildcardToRegex(pattern).test(actualStr)
-  }
-  if (!exact) {
-    return actualStr.toLowerCase().includes(pattern.toLowerCase())
-  }
-  return actualStr.toLowerCase() === pattern.toLowerCase()
-}
-
-function parseValueList(rawList: string): string[] {
-  const items: string[] = []
-  let current = ""
-  let inQuotes = false
-  let quoteChar = ""
-  for (let i = 0; i < rawList.length; i++) {
-    const ch = rawList[i]
-    if ((ch === '"' || ch === "'") && rawList[i - 1] !== "\\") {
-      if (!inQuotes) {
-        inQuotes = true
-        quoteChar = ch
-      } else if (quoteChar === ch) {
-        inQuotes = false
+/** Returns the clauses that made the expression true, or null when it is false. */
+function evaluate(expr: Expr, event: TelemetryEvent): string[] | null {
+  switch (expr.type) {
+    case "and": {
+      const clauses: string[] = []
+      for (const item of expr.items) {
+        const result = evaluate(item, event)
+        if (!result) return null
+        clauses.push(...result)
       }
-      continue
+      return clauses
     }
-    if (ch === "," && !inQuotes) {
-      if (current.trim()) items.push(current.trim())
-      current = ""
-      continue
-    }
-    current += ch
+    case "or":
+      for (const item of expr.items) {
+        const result = evaluate(item, event)
+        if (result) return result
+      }
+      return null
+    case "not":
+      return evaluate(expr.item, event) ? null : [describe(expr)]
+    case "scoped":
+      return categoryMatches(expr.category, event) ? evaluate(expr.item, event) : null
+    case "constant":
+      return expr.value ? [expr.text] : null
+    default:
+      return evaluatePredicate(expr, event) ? [expr.text] : null
   }
-  if (current.trim()) items.push(current.trim())
-  return items
 }
 
-function evaluateClause(
-  rawClause: string,
+function evaluatePredicate(
+  expr: Extract<Expr, { type: "compare" | "list" | "regex" | "cidr" }>,
   event: TelemetryEvent,
-): { matched: boolean; clauseLabel: string } {
-  let clause = rawClause.trim().replace(/^\(+|\)+$/g, "").trim()
-  let negated = false
-  if (/^not\s+/i.test(clause)) {
-    negated = true
-    clause = clause.replace(/^not\s+/i, "").replace(/^\(+|\)+$/g, "").trim()
+): boolean {
+  const actual = readField(event, expr.field)
+
+  if (expr.type === "regex") {
+    return expr.patterns.some((pattern) => {
+      const regex = cachedRegex(`r:${pattern}`, () => new RegExp(pattern, "i"))
+      // Bounded input keeps a badly written pattern from stalling ingestion.
+      return actual.some((value) => regex.test(String(value).slice(0, 8192)))
+    })
   }
 
-  let matched = false
-
-  // field in (...) or field not in (...)
-  const notInMatch = clause.match(/^([\w.]+)\s+not\s+in\s+\(([^)]+)\)$/i)
-  if (notInMatch) {
-    const val = getEventField(event, notInMatch[1])
-    const items = parseValueList(notInMatch[2])
-    matched = val === undefined ? false : !items.some((item) => matchesPattern(val, item, true))
-    return { matched: negated ? !matched : matched, clauseLabel: rawClause.trim() }
+  if (expr.type === "cidr") {
+    return actual.some((value) => expr.ranges.some((range) => ipInCidr(String(value), range)))
   }
 
-  const inMatch = clause.match(/^([\w.]+)\s+in\s+\(([^)]+)\)$/i)
-  if (inMatch) {
-    const val = getEventField(event, inMatch[1])
-    const items = parseValueList(inMatch[2])
-    matched = items.some((item) => matchesPattern(val, item, true))
-    return { matched: negated ? !matched : matched, clauseLabel: rawClause.trim() }
+  if (expr.type === "list") {
+    if (actual.length === 0) return false
+    const compare = expr.op === ":" ? looselyMatches : equals
+    const found = expr.values.some((literal) =>
+      resolveLiteral(literal, event).some((expected) => actual.some((value) => compare(value, expected))),
+    )
+    return expr.negated ? !found : found
   }
 
-  // field : (...)
-  const colonListMatch = clause.match(/^([\w.]+)\s*:\s*\(([^)]+)\)$/)
-  if (colonListMatch) {
-    const val = getEventField(event, colonListMatch[1])
-    const items = parseValueList(colonListMatch[2])
-    matched = items.some((item) => matchesPattern(val, item, false))
-    return { matched: negated ? !matched : matched, clauseLabel: rawClause.trim() }
+  if (expr.value.kind === "null") {
+    return expr.op === "!=" ? actual.length > 0 : actual.length === 0
   }
 
-  // numeric comparison: bytes_out > 1000000 or bytes_out > bytes_in
-  const numMatch = clause.match(/^([\w.]+)\s*(>=|<=|>|<)\s*([\w.]+)$/)
-  if (numMatch) {
-    const left = Number(getEventField(event, numMatch[1]))
-    const rightRaw = /^\d+(\.\d+)?$/.test(numMatch[3])
-      ? Number(numMatch[3])
-      : Number(getEventField(event, numMatch[3]))
-    if (!Number.isNaN(left) && !Number.isNaN(rightRaw)) {
-      if (numMatch[2] === ">") matched = left > rightRaw
-      if (numMatch[2] === "<") matched = left < rightRaw
-      if (numMatch[2] === ">=") matched = left >= rightRaw
-      if (numMatch[2] === "<=") matched = left <= rightRaw
+  const expected = resolveLiteral(expr.value, event)
+  if (actual.length === 0 || expected.length === 0) return false
+
+  switch (expr.op) {
+    case "==":
+      return expected.some((e) => actual.some((a) => equals(a, e)))
+    case "!=":
+      return !expected.some((e) => actual.some((a) => equals(a, e)))
+    case ":":
+      return expected.some((e) => actual.some((a) => looselyMatches(a, e)))
+    default: {
+      const left = Number(actual[0])
+      const right = Number(expected[0])
+      if (Number.isNaN(left) || Number.isNaN(right)) return false
+      if (expr.op === ">") return left > right
+      if (expr.op === "<") return left < right
+      if (expr.op === ">=") return left >= right
+      return left <= right
     }
-    return { matched: negated ? !matched : matched, clauseLabel: rawClause.trim() }
-  }
-
-  // field == val / != val / : val
-  const predMatch = clause.match(/^([\w.]+)\s*(==|!=|:)\s*(.+)$/)
-  if (predMatch) {
-    const [, field, op, rawTarget] = predMatch
-    const actual = getEventField(event, field)
-    const target = rawTarget.trim().replace(/^["']|["']$/g, "")
-    if (op === "==") {
-      matched = target === "true" || target === "false"
-        ? String(actual).toLowerCase() === target
-        : matchesPattern(actual, target, true)
-    } else if (op === "!=") {
-      matched = actual !== undefined && !matchesPattern(actual, target, true)
-    } else if (op === ":") {
-      matched = matchesPattern(actual, target, false)
-    }
-  }
-
-  return {
-    matched: negated ? !matched : matched,
-    clauseLabel: rawClause.trim(),
   }
 }
 
-function categoryMatches(ruleHeader: string, event: TelemetryEvent): boolean {
-  const h = ruleHeader.toLowerCase()
-  if (h === "any" || h === "sequence") return true
-  if (h === event.category) return true
-  if (h === "sysmon" && (event.category === "process" || event.category === "registry" || event.category === "network" || event.category === "file")) {
-    return true
+function matchEvent(query: EventQuery, event: TelemetryEvent): string[] | null {
+  // `a where x or b where y` puts the second category inside the expression, so
+  // the header only constrains the parts that do not name their own category.
+  if (query.where.type === "or" && query.where.items.some((item) => item.type === "scoped")) {
+    for (const item of query.where.items) {
+      const scoped: Expr = item.type === "scoped" ? item : { type: "scoped", category: query.category, item }
+      const result = evaluate(scoped, event)
+      if (result) return result
+    }
+    return null
   }
-  if (h === "security" && (event.category === "security" || event.category === "authentication" || event.category === "process")) {
-    return true
+  return categoryMatches(query.category, event) ? evaluate(query.where, event) : null
+}
+
+function sequenceKey(event: TelemetryEvent, fields: string[]): string | null {
+  const parts: string[] = []
+  for (const field of fields) {
+    // The last value is the most general one, so DOMAIN\user and user correlate.
+    const value = readField(event, field).at(-1)
+    if (value === undefined) return null
+    parts.push(String(value).toLowerCase())
   }
-  return false
+  return JSON.stringify(parts)
+}
+
+/**
+ * A sequence fires when `event` completes it: the event satisfies the last
+ * stage, and earlier events satisfied the previous stages in order, share the
+ * same `by` values, and fall inside `maxspan`.
+ */
+function matchSequence(
+  query: SequenceQuery,
+  event: TelemetryEvent,
+  history: TelemetryEvent[],
+): { clauses: string[]; eventIds: string[] } | null {
+  const lastIndex = query.stages.length - 1
+  const keyFields = (index: number) => [...query.by, ...query.stages[index].by]
+
+  const finalClauses = matchEvent(query.stages[lastIndex].query, event)
+  if (!finalClauses) return null
+  const key = sequenceKey(event, keyFields(lastIndex))
+  if (key === null) return null
+
+  const completedAt = Date.parse(event.timestamp)
+  const earliest = query.maxspanMs === undefined ? -Infinity : completedAt - query.maxspanMs
+  const candidates = history
+    .map((item) => ({ item, at: Date.parse(item.timestamp) }))
+    .filter(({ item, at }) => item.id !== event.id && at >= earliest && at <= completedAt)
+    .sort((a, b) => a.at - b.at)
+
+  // Working backwards and taking the latest candidate for each stage always
+  // leaves the most room for the stages before it, so no backtracking is needed.
+  const clauses = [finalClauses]
+  const eventIds = [event.id]
+  let cursor = candidates.length - 1
+  for (let stage = lastIndex - 1; stage >= 0; stage--) {
+    let found: string[] | null = null
+    for (; cursor >= 0 && !found; cursor--) {
+      const { item } = candidates[cursor]
+      if (sequenceKey(item, keyFields(stage)) !== key) continue
+      found = matchEvent(query.stages[stage].query, item)
+      if (found) eventIds.unshift(item.id)
+    }
+    if (!found) return null
+    clauses.unshift(found)
+  }
+  return { clauses: clauses.flat(), eventIds }
+}
+
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+function indicatorRegex(ioc: IntelIndicator): RegExp {
+  return cachedRegex(`i:${ioc.type}:${ioc.value}`, () => {
+    // 1.2.3.4 must not match 11.2.3.45, and evil.com must not match notevil.com
+    // or evil.com.au. A subdomain of an indicator does count.
+    const before = ioc.type === "domain" ? "(?<![\\w-])" : "(?<![\\w.-])"
+    return new RegExp(`${before}${escapeRegex(ioc.value)}(?![\\w-]|\\.\\w)`, "i")
+  })
+}
+
+export function matchIntel(event: TelemetryEvent, indicators: IntelIndicator[]): IntelIndicator[] {
+  const haystack = [
+    event.destinationIp,
+    event.sourceIp,
+    event.destinationDomain,
+    event.commandLine,
+    event.fileName,
+    event.fileHash,
+    event.registryValueData,
+    event.message,
+  ]
+    .filter(Boolean)
+    .join("\n")
+  if (!haystack) return []
+  const lower = haystack.toLowerCase()
+
+  return indicators.filter((ioc) => {
+    if (!ioc.value || !lower.includes(ioc.value.toLowerCase())) return false
+    return ioc.type === "url" || indicatorRegex(ioc).test(haystack)
+  })
+}
+
+const SEVERITY_BASE: Record<NonNullable<StoredRule["level"]>, number> = {
+  critical: 84,
+  high: 76,
+  medium: 66,
+  low: 54,
+}
+
+function scoreConfidence(level: StoredRule["level"], clauses: number, intelHits: number, modifier: number): number {
+  const score =
+    SEVERITY_BASE[level || "medium"] + Math.min(16, clauses * 4) + (intelHits > 0 ? 12 : 0) + modifier
+  return Math.max(15, Math.min(99, Math.round(score)))
+}
+
+const queryCache = new Map<string, Query | null>()
+
+function parseCached(source: string): Query | null {
+  let query = queryCache.get(source)
+  if (query === undefined) {
+    try {
+      query = parseQuery(source)
+    } catch {
+      query = null
+    }
+    if (queryCache.size > 5000) queryCache.clear()
+    queryCache.set(source, query)
+  }
+  return query
 }
 
 export function evaluateRuleAgainstEvent(
   rule: StoredRule,
   event: TelemetryEvent,
   intelIndicators: IntelIndicator[],
-): {
-  matched: boolean
-  confidence: number
-  matchedClauses: string[]
-  matchedIntel: IntelIndicator[]
-} {
-  const cleaned = rule.elkQuery.replace(/^kql\s+/i, "").trim()
-  if (!cleaned) {
-    return { matched: false, confidence: 0, matchedClauses: [], matchedIntel: [] }
+  history: TelemetryEvent[] = [],
+): EvaluationResult {
+  const query = parseCached(rule.elkQuery)
+  if (!query) return NO_MATCH
+
+  let matchedClauses: string[]
+  let eventIds = [event.id]
+  if (query.type === "sequence") {
+    const result = matchSequence(query, event, history)
+    if (!result) return NO_MATCH
+    matchedClauses = result.clauses
+    eventIds = result.eventIds
+  } else {
+    const result = matchEvent(query, event)
+    if (!result) return NO_MATCH
+    matchedClauses = result
   }
 
-  // Handle sequence rules by checking each bracketed stage; match if the event satisfies at least the final/primary stage
-  let body = cleaned
-  let header = "any"
-
-  if (/^sequence\b/i.test(cleaned)) {
-    const stages = Array.from(cleaned.matchAll(/\[([\s\S]*?)\]/g)).map((m) => m[1].trim())
-    if (stages.length === 0) {
-      return { matched: false, confidence: 0, matchedClauses: [], matchedIntel: [] }
-    }
-    // Check if the event satisfies any stage (or all clauses of the most specific stage)
-    for (const stage of stages.reverse()) {
-      const m = stage.match(/^(\w+)\s+where\s+([\s\S]+)$/i)
-      if (!m) continue
-      const stageRule: StoredRule = { ...rule, elkQuery: stage }
-      const res = evaluateRuleAgainstEvent(stageRule, event, intelIndicators)
-      if (res.matched) return res
-    }
-    return { matched: false, confidence: 0, matchedClauses: [], matchedIntel: [] }
-  }
-
-  const whereMatch = cleaned.match(/^(\w+)\s+where\s+([\s\S]+)$/i)
-  if (whereMatch) {
-    header = whereMatch[1]
-    body = whereMatch[2]
-  }
-
-  if (!categoryMatches(header, event)) {
-    return { matched: false, confidence: 0, matchedClauses: [], matchedIntel: [] }
-  }
-
-  // Evaluate OR-separated groups where each group is AND-separated clauses
-  const orBranches = body.split(/\s+or\s+/i).map((b) => b.trim()).filter(Boolean)
-  let winningClauses: string[] = []
-  let ruleMatched = false
-
-  for (const branch of orBranches) {
-    const andClauses = branch.split(/\s+and\s+/i).map((c) => c.trim()).filter(Boolean)
-    if (andClauses.length === 0) continue
-
-    const results = andClauses.map((c) => evaluateClause(c, event))
-    if (results.every((r) => r.matched)) {
-      ruleMatched = true
-      winningClauses = results.map((r) => r.clauseLabel)
-      break
-    }
-  }
-
-  if (!ruleMatched) {
-    return { matched: false, confidence: 0, matchedClauses: [], matchedIntel: [] }
-  }
-
-  // Correlate event values against pulled Threat Intel IOCs
-  const eventBlob = [
-    event.destinationIp,
-    event.sourceIp,
-    event.destinationDomain,
-    event.commandLine,
-    event.fileName,
-    event.message,
-  ]
-    .filter(Boolean)
-    .join(" ")
-    .toLowerCase()
-
-  const matchedIntel = intelIndicators.filter(
-    (ioc) => ioc.value && eventBlob.includes(ioc.value.toLowerCase()),
-  )
-
-  const severityBase: Record<NonNullable<StoredRule["level"]>, number> = {
-    critical: 84,
-    high: 76,
-    medium: 66,
-    low: 54,
-  }
-  const base = severityBase[rule.level || "medium"]
-  const clauseBonus = Math.min(16, winningClauses.length * 4)
-  const intelBonus = matchedIntel.length > 0 ? 12 : 0
-  const confidence = Math.max(15, Math.min(99, Math.round(base + clauseBonus + intelBonus + rule.confidenceModifier)))
-
+  const matchedIntel = matchIntel(event, intelIndicators)
   return {
     matched: true,
-    confidence,
-    matchedClauses: winningClauses,
+    confidence: scoreConfidence(rule.level, matchedClauses.length, matchedIntel.length, rule.confidenceModifier),
+    matchedClauses,
     matchedIntel,
+    eventIds,
   }
 }
 
+/** The implicit rule behind a detection raised by a threat-intelligence match alone. */
+export function intelMatchRule(ioc: IntelIndicator): StoredRule {
+  return {
+    id: `intel-${ioc.id}`,
+    title: `Threat intelligence match: ${ioc.value}`,
+    description: ioc.title,
+    aptId: ioc.relatedApts[0],
+    format: "elk",
+    elkQuery: "",
+    source: "builtin",
+    sourceRef: ioc.source,
+    status: "active",
+    level: ioc.severity,
+    mitreTechniques: [],
+    confidenceModifier: 0,
+    author: ioc.source,
+    createdAt: ioc.fetchedAt,
+    updatedAt: ioc.fetchedAt,
+  }
+}
+
+export function intelMatchConfidence(ioc: IntelIndicator): number {
+  return scoreConfidence(ioc.severity, 1, 1, 0)
+}

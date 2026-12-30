@@ -1,4 +1,5 @@
 import { aptMitigationIR, aptOverviewIntro, aptRules, dataSources, phases } from "./data"
+import { attackTechniques } from "./mitre"
 import type { IntelIndicator, RagCitation, StoredRule, TelemetryEvent } from "./types"
 
 interface KnowledgeChunk {
@@ -21,13 +22,23 @@ function tokenize(text: string): string[] {
 function buildKnowledgeCorpus(intel: IntelIndicator[]): KnowledgeChunk[] {
   const chunks: KnowledgeChunk[] = []
 
+  for (const [id, technique] of Object.entries(attackTechniques)) {
+    chunks.push({
+      id: `technique:${id}`,
+      sourceType: "mitre_technique",
+      label: `MITRE ATT&CK ${id}: ${technique.name}`,
+      text: technique.summary,
+      techniques: [id],
+    })
+  }
+
   for (const p of phases) {
     chunks.push({
       id: `phase:${p.id}`,
       sourceType: "mitre_technique",
       label: `Phase: ${p.name}`,
       text: `${p.name} — ${p.description}. Relevant telemetry and rules cover ${p.rules.length} curated queries.`,
-      techniques: [],
+      techniques: p.rules.flatMap((r) => r.techniques),
     })
   }
 
@@ -38,7 +49,7 @@ function buildKnowledgeCorpus(intel: IntelIndicator[]): KnowledgeChunk[] {
       label: `APT Profile: ${apt.name}`,
       text: `${apt.name} typical behaviors: ${apt.overview.join("; ")}.`,
       aptHint: aptId,
-      techniques: apt.rules.flatMap((r) => (r.title?.match(/T\d{4}(?:\.\d{3})?/g) || [])),
+      techniques: apt.rules.flatMap((r) => r.title.match(/T\d{4}(?:\.\d{3})?/g) || []),
     })
   }
 
@@ -81,7 +92,7 @@ function buildKnowledgeCorpus(intel: IntelIndicator[]): KnowledgeChunk[] {
       sourceType: "threat_intel",
       label: `${item.source}: ${item.value}`,
       text: `${item.title}. ${item.description}`,
-      techniques: item.type === "technique" ? [item.value] : [],
+      techniques: [],
     })
   }
 
@@ -107,9 +118,8 @@ function scoreChunk(
     score += 1.5
   }
   for (const t of techniques) {
-    if (chunk.techniques.includes(t) || chunk.text.toUpperCase().includes(t)) {
-      score += 2.0
-    }
+    // A chunk about exactly this technique beats one that merely mentions it.
+    if (chunk.techniques.includes(t)) score += chunk.techniques.length === 1 ? 2.5 : 1
   }
   return Number(score.toFixed(3))
 }

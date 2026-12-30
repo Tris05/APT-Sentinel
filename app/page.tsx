@@ -109,10 +109,10 @@ export default function HomePage() {
 
         {/* Highlight: Phases preview */}
         <div id="phases" className="mt-12">
-          <h3 className="text-xl font-semibold">APT Lifecycle Preview</h3>
+          <h3 className="text-xl font-semibold">APT Lifecycle</h3>
           <p className="text-sm text-muted-foreground mt-2">Jump directly to the detection rules for each phase.</p>
           <div className="mt-6 grid md:grid-cols-3 gap-4">
-            {phases.slice(0, 6).map((p) => (
+            {phases.map((p, i) => (
               <Link
                 key={p.id}
                 href={`/rules/${p.id}`}
@@ -123,7 +123,7 @@ export default function HomePage() {
                     <h4 className="font-medium">{p.name}</h4>
                     <p className="text-sm text-muted-foreground mt-1">{p.description}</p>
                   </div>
-                  <span className="font-mono text-xs text-primary">{String(phases.indexOf(p) + 1).padStart(2, "0")}</span>
+                  <span className="font-mono text-xs text-primary">{String(i + 1).padStart(2, "0")}</span>
                 </div>
                 <span className="mt-4 inline-flex h-8 items-center rounded-md bg-primary/15 px-3 text-xs text-primary group-hover:bg-primary/25">
                   Get Rules

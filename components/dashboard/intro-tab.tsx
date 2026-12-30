@@ -22,9 +22,9 @@ export function IntroTab() {
       <div className="grid md:grid-cols-2 gap-6">
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-blue-500 dark:text-blue-400">Overview: Advanced Persistent Threats</CardTitle>
+            <CardTitle>Overview: Advanced Persistent Threats</CardTitle>
           </CardHeader>
-          <CardContent className="grid grid-cols-[auto,1fr] gap-4">
+          <CardContent className="grid grid-cols-[auto_1fr] gap-4">
             <img
               src="/images/illustrations/cybersecurity-shield-illustration.jpg"
               alt="Cybersecurity shield"
@@ -40,9 +40,9 @@ export function IntroTab() {
 
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-blue-500 dark:text-blue-400">{aptOverviewIntro.lifecycleTitle}</CardTitle>
+            <CardTitle>{aptOverviewIntro.lifecycleTitle}</CardTitle>
           </CardHeader>
-          <CardContent className="grid grid-cols-[auto,1fr] gap-4">
+          <CardContent className="grid grid-cols-[auto_1fr] gap-4">
             <img
               src="/images/illustrations/attack-lifecycle-diagram.jpg"
               alt="Attack lifecycle diagram"
@@ -59,7 +59,7 @@ export function IntroTab() {
 
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-blue-500 dark:text-blue-400">Tracked Threat Actor Matrix</CardTitle>
+          <CardTitle>Tracked Threat Actor Matrix</CardTitle>
         </CardHeader>
         <CardContent>
           <div className="overflow-auto rounded-md border">
@@ -89,14 +89,14 @@ export function IntroTab() {
 
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-blue-500 dark:text-blue-400">APT Lifecycle Phases</CardTitle>
+          <CardTitle>APT Lifecycle Phases</CardTitle>
         </CardHeader>
         <CardContent>
-          <ol className="relative mt-2 ml-4 border-s-2 border-blue-200">
-            {phases.map((p, idx) => (
+          <ol className="relative mt-2 ml-4 border-s-2 border-border">
+            {phases.map((p) => (
               <li key={p.id} className="ms-6 pb-8 last:pb-0 relative">
                 <span
-                  className="absolute -start-2.5 mt-1.5 h-3 w-3 rounded-full bg-blue-600 ring-2 ring-white"
+                  className="absolute -start-2.5 mt-1.5 h-3 w-3 rounded-full bg-primary ring-2 ring-background"
                   aria-hidden="true"
                 />
                 <div className="rounded-md border p-4 bg-card">
@@ -114,18 +114,12 @@ export function IntroTab() {
                   <div className="mt-4">
                     <Link
                       href={`/rules/${p.id}`}
-                      className="inline-flex h-9 items-center rounded-md bg-blue-600 px-3 text-xs text-white hover:bg-blue-700"
+                      className="inline-flex h-9 items-center rounded-md bg-primary px-3 text-xs text-primary-foreground hover:bg-primary/90"
                     >
                       Get Rules
                     </Link>
                   </div>
                 </div>
-                {idx < phases.length - 1 && (
-                  <span
-                    className="absolute left-[-2px] top-[calc(100%-2px)] h-8 w-[2px] bg-blue-200"
-                    aria-hidden="true"
-                  />
-                )}
               </li>
             ))}
           </ol>

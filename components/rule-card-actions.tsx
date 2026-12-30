@@ -36,12 +36,12 @@ export function RuleCardActions({
             </span>
           )}
           {typeof confidenceModifier === "number" && confidenceModifier !== 0 && (
-            <span className="rounded bg-blue-500/15 px-2 py-0.5 text-blue-600 dark:text-blue-300">
-              Tuning: {confidenceModifier > 0 ? `+${confidenceModifier}` : confidenceModifier}%
+            <span className="rounded bg-secondary px-2 py-0.5 text-secondary-foreground">
+              Tuning: {confidenceModifier > 0 ? `+${confidenceModifier}` : confidenceModifier}
             </span>
           )}
           {mitreTechniques?.map((t) => (
-            <span key={t} className="rounded bg-amber-500/15 px-2 py-0.5 font-mono text-amber-700 dark:text-amber-300">
+            <span key={t} className="rounded bg-amber-500/15 px-2 py-0.5 font-mono text-amber-300">
               {t}
             </span>
           ))}

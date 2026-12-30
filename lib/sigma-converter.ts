@@ -1,4 +1,6 @@
 import yaml from "js-yaml"
+import type { AptId, PhaseId } from "./data"
+import { collectClauses, EqlSyntaxError, parseQuery, stripKqlPrefix, type Expr, type Literal, type Query } from "./eql"
 
 export interface SigmaDocument {
   title?: string
@@ -57,6 +59,7 @@ const LOGSOURCE_TO_EQL: Record<string, string> = {
   registry_add: "registry",
   registry_delete: "registry",
   registry_event: "registry",
+  registry_rename: "registry",
   file_event: "file",
   file_change: "file",
   file_delete: "file",
@@ -79,9 +82,10 @@ const SIGMA_FIELD_TO_ECS: Record<string, string> = {
   OriginalFileName: "process.pe.original_file_name",
   CurrentDirectory: "process.working_directory",
   User: "user.name",
+  SubjectUserName: "winlog.event_data.SubjectUserName",
+  ParentUser: "winlog.event_data.ParentUser",
   LogonId: "winlog.event_data.SubjectLogonId",
   IntegrityLevel: "winlog.event_data.IntegrityLevel",
-  Hashes: "process.hash.sha256",
   sha256: "file.hash.sha256",
   md5: "file.hash.md5",
   SourceIp: "source.ip",
@@ -91,7 +95,6 @@ const SIGMA_FIELD_TO_ECS: Record<string, string> = {
   DestinationAddress: "destination.ip",
   DestinationPort: "destination.port",
   DestinationHostname: "destination.domain",
-  Initiated: "network.direction",
   QueryName: "dns.question.name",
   QueryResults: "dns.resolved_ip",
   TargetObject: "registry.path",
@@ -102,6 +105,7 @@ const SIGMA_FIELD_TO_ECS: Record<string, string> = {
   ScriptBlockText: "powershell.file.script_block_text",
   EventID: "event.code",
   Provider_Name: "event.provider",
+  Channel: "winlog.channel",
   LogonType: "winlog.event_data.LogonType",
   TargetUserName: "winlog.event_data.TargetUserName",
   TaskName: "winlog.event_data.TaskName",
@@ -116,9 +120,6 @@ const ECS_TO_SIGMA_FIELD: Record<string, string> = Object.entries(SIGMA_FIELD_TO
     return acc
   },
   {
-    "process.name": "Image",
-    "process.parent.name": "ParentImage",
-    "process.parent_name": "ParentImage",
     "process.command_line": "CommandLine",
     "source.ip": "SourceIp",
     "destination.ip": "DestinationIp",
@@ -155,99 +156,152 @@ function normalizeLevel(level?: string): "low" | "medium" | "high" | "critical" 
   return "medium"
 }
 
-function escapeEqlString(val: unknown): string {
-  return String(val).replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+class SigmaCompileError extends Error {}
+
+function quote(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
 }
 
-function formatPatternValue(raw: unknown, modifiers: string[]): string {
-  const str = String(raw)
-  if (modifiers.includes("contains")) {
-    return `"*${escapeEqlString(str)}*"`
-  }
-  if (modifiers.includes("startswith")) {
-    return `"${escapeEqlString(str)}*"`
-  }
-  if (modifiers.includes("endswith")) {
-    return `"*${escapeEqlString(str)}"`
-  }
-  return `"${escapeEqlString(str)}"`
+function anyOf(clauses: string[]): string {
+  return clauses.length === 1 ? clauses[0] : `(${clauses.join(" or ")})`
+}
+
+function allOf(clauses: string[]): string {
+  return clauses.length === 1 ? clauses[0] : `(${clauses.join(" and ")})`
+}
+
+const SUPPORTED_MODIFIERS = new Set([
+  "contains",
+  "startswith",
+  "endswith",
+  "all",
+  "re",
+  "i",
+  "cidr",
+  "windash",
+  "exists",
+  "cased",
+  "gt",
+  "gte",
+  "lt",
+  "lte",
+])
+
+const NUMERIC_MODIFIERS: Record<string, string> = { gt: ">", gte: ">=", lt: "<", lte: "<=" }
+
+/** Sigma's `windash`: a flag may be introduced by any of these characters. */
+function expandWindash(value: string): string[] {
+  const variants = ["-", "/", "\u2013", "\u2014", "\u2015"].map((dash) => value.replace(/(^|\s)[-/](?=\S)/g, `$1${dash}`))
+  return Array.from(new Set([value, ...variants]))
+}
+
+function wrapWildcards(value: string, modifiers: string[]): string {
+  if (modifiers.includes("contains")) return `*${value}*`
+  if (modifiers.includes("startswith")) return `${value}*`
+  if (modifiers.includes("endswith")) return `*${value}`
+  return value
+}
+
+/** Sysmon stores every hash in one `Hashes` field as `MD5=...,SHA256=...`. */
+function compileHashes(values: unknown[], join: (clauses: string[]) => string): string {
+  return join(
+    values.map((value) => {
+      const text = String(value).replace(/\*/g, "")
+      const [, algorithm, digest] = text.match(/^(MD5|SHA1|SHA256|IMPHASH)=([0-9a-f]+)$/i) || []
+      const hash = digest || text
+      if (!/^[0-9a-f]+$/i.test(hash)) throw new SigmaCompileError(`"${text}" is not a usable hash value.`)
+      if (algorithm?.toUpperCase() === "IMPHASH") return `process.pe.imphash : ${quote(hash)}`
+      const byLength: Record<number, string> = { 32: "md5", 40: "sha1", 64: "sha256" }
+      const name = algorithm?.toLowerCase() || byLength[hash.length]
+      if (!name) throw new SigmaCompileError(`Could not tell which algorithm produced the hash "${text}".`)
+      return `process.hash.${name} : ${quote(hash)}`
+    }),
+  )
 }
 
 function compileFieldPredicate(fieldSpec: string, rawValue: unknown): string {
-  const parts = fieldSpec.split("|")
-  const sigmaField = parts[0]
-  const modifiers = parts.slice(1).map((m) => m.toLowerCase())
-  const ecsField = SIGMA_FIELD_TO_ECS[sigmaField] || sigmaField
-
-  if (rawValue === null || rawValue === undefined) {
-    return `${ecsField} == null`
+  const [sigmaField, ...rest] = fieldSpec.split("|")
+  const modifiers = rest.map((m) => m.toLowerCase())
+  const unsupported = modifiers.filter((m) => !SUPPORTED_MODIFIERS.has(m))
+  if (unsupported.length > 0) {
+    // Ignoring a modifier would deploy a rule that means something else.
+    throw new SigmaCompileError(`Unsupported Sigma modifier "${unsupported.join("|")}" on field "${sigmaField}".`)
   }
 
+  // A bare `|all` key holds keywords to look for anywhere in the event message.
+  const field = sigmaField === "" ? "message" : SIGMA_FIELD_TO_ECS[sigmaField] || sigmaField
   const values = Array.isArray(rawValue) ? rawValue : [rawValue]
+  const join = modifiers.includes("all") ? allOf : anyOf
 
+  if (values.length === 0) throw new SigmaCompileError(`Field "${sigmaField}" has an empty value list.`)
+  if (values.some((v) => typeof v === "object" && v !== null)) {
+    throw new SigmaCompileError(`Field "${sigmaField}" has a nested value, which Sigma does not allow.`)
+  }
+
+  if (modifiers.includes("exists")) {
+    return `${field} ${values[0] === false || values[0] === "false" ? "==" : "!="} null`
+  }
   if (modifiers.includes("re")) {
-    const patterns = values.map((v) => `${ecsField} : /${String(v)}/`)
-    return patterns.length > 1 ? `(${patterns.join(" or ")})` : patterns[0]
+    // regex~ already ignores case, and neither Elastic nor JavaScript accepts an inline (?i).
+    return join(values.map((v) => `${field} regex~ ${quote(String(v).replace(/^\(\?i\)/, ""))}`))
   }
-
   if (modifiers.includes("cidr")) {
-    const cidrs = values.map((v) => `cidrmatch(${ecsField}, "${escapeEqlString(v)}")`)
-    return cidrs.length > 1 ? `(${cidrs.join(" or ")})` : cidrs[0]
+    return join(values.map((v) => `cidrMatch(${field}, ${quote(String(v))})`))
+  }
+  const numeric = modifiers.find((m) => NUMERIC_MODIFIERS[m])
+  if (numeric) {
+    return join(
+      values.map((v) => {
+        if (v === null || v === "" || Number.isNaN(Number(v))) {
+          throw new SigmaCompileError(`Modifier "${numeric}" on "${sigmaField}" needs a number.`)
+        }
+        return `${field} ${NUMERIC_MODIFIERS[numeric]} ${Number(v)}`
+      }),
+    )
+  }
+  if (sigmaField === "Hashes") return compileHashes(values, join)
+  if (sigmaField === "Initiated") {
+    return String(values[0]).toLowerCase() === "true"
+      ? 'network.direction : ("outbound", "egress")'
+      : 'network.direction : ("inbound", "ingress")'
   }
 
-  const hasWildcardModifier =
-    modifiers.includes("contains") ||
-    modifiers.includes("startswith") ||
-    modifiers.includes("endswith")
+  const hasPosition = modifiers.some((m) => m === "contains" || m === "startswith" || m === "endswith")
+  const compiled = values.map((v) => {
+    if (v === null || v === undefined) return `${field} == null`
+    if ((typeof v === "number" || typeof v === "boolean") && !hasPosition) return `${field} == ${v}`
+    const variants = modifiers.includes("windash") ? expandWindash(String(v)) : [String(v)]
+    return anyOf(
+      variants.map((variant) => {
+        const pattern = sigmaField === "" ? `*${variant}*` : wrapWildcards(variant, modifiers)
+        return `${field} ${/[*?]/.test(pattern) ? ":" : "=="} ${quote(pattern)}`
+      }),
+    )
+  })
+  if (compiled.length === 1 || modifiers.includes("all")) return join(compiled)
 
-  const allNumeric = values.every((v) => typeof v === "number")
-
-  if (modifiers.includes("all")) {
-    const clauses = values.map((v) => {
-      if (allNumeric) return `${ecsField} == ${v}`
-      const op = hasWildcardModifier || String(v).includes("*") ? ":" : "=="
-      return `${ecsField} ${op} ${formatPatternValue(v, modifiers)}`
-    })
-    return clauses.length > 1 ? `(${clauses.join(" and ")})` : clauses[0]
+  // Collapse `f == "a" or f == "b"` into a list, which is what an analyst would write.
+  if (values.every((v) => typeof v === "number")) return `${field} in (${values.join(", ")})`
+  if (values.every((v) => typeof v === "string") && !modifiers.includes("windash")) {
+    const patterns = values.map((v) => (sigmaField === "" ? `*${v}*` : wrapWildcards(String(v), modifiers)))
+    const wild = patterns.filter((p) => /[*?]/.test(p)).length
+    if (wild === patterns.length) return `${field} : (${patterns.map(quote).join(", ")})`
+    if (wild === 0) return `${field} in (${patterns.map(quote).join(", ")})`
   }
-
-  if (values.length === 1) {
-    const v = values[0]
-    if (typeof v === "number") return `${ecsField} == ${v}`
-    if (typeof v === "boolean") return `${ecsField} == ${v}`
-    const op = hasWildcardModifier || String(v).includes("*") ? ":" : "=="
-    return `${ecsField} ${op} ${formatPatternValue(v, modifiers)}`
-  }
-
-  if (allNumeric) {
-    return `${ecsField} in (${values.join(", ")})`
-  }
-
-  const formatted = values.map((v) => formatPatternValue(v, modifiers))
-  const op = hasWildcardModifier || values.some((v) => String(v).includes("*")) ? ":" : "in"
-  return `${ecsField} ${op} (${formatted.join(", ")})`
+  return anyOf(compiled)
 }
 
 function compileSelectionBlock(block: unknown): string {
   if (Array.isArray(block)) {
-    const subClauses = block.map((item) => {
-      if (typeof item === "object" && item !== null) {
-        return compileSelectionBlock(item)
-      }
-      return `message : "*${escapeEqlString(item)}*"`
-    })
-    return subClauses.length > 1 ? `(${subClauses.join(" or ")})` : subClauses[0] || "true"
+    if (block.length === 0) throw new SigmaCompileError("A detection block is empty.")
+    return anyOf(block.map((item) => compileSelectionBlock(item)))
   }
-
   if (typeof block !== "object" || block === null) {
-    return `message : "*${escapeEqlString(block)}*"`
+    return `message : ${quote(`*${String(block)}*`)}`
   }
-
   const entries = Object.entries(block as Record<string, unknown>)
-  if (entries.length === 0) return "true"
-
-  const clauses = entries.map(([field, val]) => compileFieldPredicate(field, val))
-  return clauses.length > 1 ? `(${clauses.join(" and ")})` : clauses[0]
+  if (entries.length === 0) throw new SigmaCompileError("A detection block is empty.")
+  return allOf(entries.map(([field, val]) => compileFieldPredicate(field, val)))
 }
 
 function tokenizeCondition(cond: string): string[] {
@@ -296,8 +350,9 @@ function resolveConditionTokens(
       out.push(lower)
       continue
     }
-    if (lower === "|" || lower.startsWith("count(") || lower.startsWith("near")) {
-      errors.push(`Aggregation/pipe operator "${tok}" is not directly expressible in single-event EQL; omitted or simplified.`)
+    if (lower === "|" || lower.startsWith("count(") || lower === "near") {
+      // Dropping the aggregation would turn "more than 5 of these" into "any one of these".
+      errors.push("Aggregations and pipes in a Sigma condition are not supported.")
       break
     }
 
@@ -307,7 +362,7 @@ function resolveConditionTokens(
       const pattern = quantMatch[2]
       const matchedKeys =
         pattern.toLowerCase() === "them"
-          ? selectionNames
+          ? selectionNames.filter((name) => !name.startsWith("_"))
           : selectionNames.filter((name) => {
               const regex = new RegExp("^" + pattern.replace(/\*/g, ".*") + "$")
               return regex.test(name)
@@ -386,14 +441,6 @@ export function validateSigmaYaml(sigmaYaml: string): RuleValidationResult {
     errors.push('Missing required "detection.condition" expression.')
   }
 
-  const extractedClauses: string[] = []
-  if (doc.detection && typeof doc.detection === "object") {
-    for (const [k, v] of Object.entries(doc.detection)) {
-      if (k === "condition" || k === "timeframe") continue
-      extractedClauses.push(`${k}: ${compileSelectionBlock(v)}`)
-    }
-  }
-
   const compiled = compileSigmaToElk(sigmaYaml)
   for (const e of compiled.errors) {
     if (!errors.includes(e)) errors.push(e)
@@ -407,7 +454,7 @@ export function validateSigmaYaml(sigmaYaml: string): RuleValidationResult {
     errors,
     warnings,
     extractedTechniques: extractMitreTechniquesFromTags(doc.tags),
-    extractedClauses,
+    extractedClauses: compiled.success ? extractElkClauses(compiled.output) : [],
     title: doc.title,
     level: normalizeLevel(doc.level),
   }
@@ -463,7 +510,21 @@ export function compileSigmaToElk(sigmaYaml: string): ConversionResult {
   const compiledSelections: Record<string, string> = {}
   for (const [key, val] of Object.entries(doc.detection)) {
     if (key === "condition" || key === "timeframe") continue
-    compiledSelections[key] = compileSelectionBlock(val)
+    try {
+      compiledSelections[key] = compileSelectionBlock(val)
+    } catch (err) {
+      if (!(err instanceof SigmaCompileError)) throw err
+      return {
+        success: false,
+        output: "",
+        errors: [err.message],
+        warnings,
+        mitreTechniques,
+        title: doc.title,
+        description: doc.description,
+        level: normalizeLevel(doc.level),
+      }
+    }
   }
 
   const condition = doc.detection.condition
@@ -484,20 +545,31 @@ export function compileSigmaToElk(sigmaYaml: string): ConversionResult {
 
   const resolved = resolveConditionTokens(condition, compiledSelections)
   for (const err of resolved.errors) {
-    if (err.includes("Aggregation/pipe")) warnings.push(err)
-    else errors.push(err)
+    errors.push(err)
   }
 
   const extraFilters: string[] = []
-  if (doc.logsource?.product === "windows" && eqlCategory === "any" && doc.logsource.service) {
-    extraFilters.push(`event.provider : "*${escapeEqlString(doc.logsource.service)}*"`)
-  }
-  if (categoryKey === "ps_script" || categoryKey === "powershell") {
-    extraFilters.push(`event.code in (4103, 4104)`)
+  const service = doc.logsource?.service?.toLowerCase()
+  if (categoryKey === "ps_script") {
+    extraFilters.push("event.code == 4104")
+  } else if (categoryKey === "ps_module") {
+    extraFilters.push("event.code == 4103")
+  } else if (service?.startsWith("powershell")) {
+    extraFilters.push(`event.provider : "*PowerShell*"`)
+  } else if (doc.logsource?.product === "windows" && eqlCategory === "any" && service) {
+    extraFilters.push(`winlog.channel : ${quote(`*${service}*`)}`)
   }
 
-  const bodyExpr = [resolved.expression, ...extraFilters].filter(Boolean).join(" and ")
-  const output = bodyExpr ? `${eqlCategory} where ${bodyExpr}` : `${eqlCategory} where true`
+  // Parenthesize so the filter applies to the whole condition, not its last "or" branch.
+  const conditionExpr = extraFilters.length > 0 ? `(${resolved.expression})` : resolved.expression
+  const output = `${eqlCategory} where ${[conditionExpr, ...extraFilters].join(" and ")}`
+  if (errors.length === 0) {
+    try {
+      parseQuery(output)
+    } catch (err) {
+      errors.push(`Could not compile the condition "${condition}": ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
 
   return {
     success: errors.length === 0,
@@ -512,183 +584,255 @@ export function compileSigmaToElk(sigmaYaml: string): ConversionResult {
 }
 
 export function extractElkClauses(query: string): string[] {
-  const cleaned = query.replace(/^kql\s+/i, "").trim()
-  const whereIdx = cleaned.toLowerCase().indexOf("where ")
-  const body = whereIdx >= 0 ? cleaned.slice(whereIdx + 6) : cleaned
-  return body
-    .split(/\s+(?:and|or)\s+/i)
-    .map((s) => s.trim().replace(/^\(+|\)+$/g, ""))
-    .filter(Boolean)
+  try {
+    return collectClauses(parseQuery(query))
+  } catch {
+    return []
+  }
 }
 
+const EVENT_CATEGORIES = new Set([
+  "process",
+  "network",
+  "registry",
+  "file",
+  "library",
+  "dns",
+  "sysmon",
+  "security",
+  "any",
+  "authentication",
+  "email",
+])
+
 export function validateElkQuery(query: string): RuleValidationResult {
+  const cleaned = stripKqlPrefix(query)
+  const extractedTechniques = extractMitreTechniquesFromText(cleaned)
+
+  let parsed: Query
+  try {
+    parsed = parseQuery(cleaned)
+  } catch (err) {
+    if (!(err instanceof EqlSyntaxError)) throw err
+    return { valid: false, errors: [err.message], warnings: [], extractedTechniques, extractedClauses: [] }
+  }
+
   const errors: string[] = []
   const warnings: string[] = []
-  const cleaned = query.replace(/^kql\s+/i, "").trim()
-
-  if (!cleaned) {
-    return {
-      valid: false,
-      errors: ["Query cannot be empty."],
-      warnings: [],
-      extractedTechniques: [],
-      extractedClauses: [],
+  const events = parsed.type === "sequence" ? parsed.stages.map((stage) => stage.query) : [parsed]
+  const categories = events.map((event) => event.category)
+  for (const event of events) {
+    if (event.where.type !== "or") continue
+    for (const item of event.where.items) if (item.type === "scoped") categories.push(item.category)
+  }
+  for (const category of new Set(categories)) {
+    if (!EVENT_CATEGORIES.has(category)) {
+      errors.push(`Unknown event category "${category}". Use one of: ${Array.from(EVENT_CATEGORIES).join(", ")}.`)
     }
   }
-
-  // Check balanced parentheses
-  let depth = 0
-  let inQuotes = false
-  let quoteChar = ""
-  for (let i = 0; i < cleaned.length; i++) {
-    const ch = cleaned[i]
-    const prev = i > 0 ? cleaned[i - 1] : ""
-    if ((ch === '"' || ch === "'") && prev !== "\\") {
-      if (!inQuotes) {
-        inQuotes = true
-        quoteChar = ch
-      } else if (quoteChar === ch) {
-        inQuotes = false
-      }
-    } else if (!inQuotes) {
-      if (ch === "(") depth++
-      if (ch === ")") depth--
-      if (depth < 0) {
-        errors.push("Unmatched closing parenthesis ')' in query.")
-        break
-      }
-    }
+  if (events.some((event) => !event.explicitCategory)) {
+    warnings.push('No event category given (for example "process where ..."), so the rule checks every event.')
   }
-  if (inQuotes) errors.push(`Unterminated string literal (${quoteChar}) in query.`)
-  if (depth > 0) errors.push("Unclosed opening parenthesis '(' in query.")
-
-  const hasOperator = /(==|!=|<=|>=|<|>|:|\bin\b|\bwhere\b)/i.test(cleaned)
-  if (!hasOperator) {
-    errors.push("Query must contain a valid EQL/KQL comparison operator (==, :, in, where, >, <).")
-  }
-
-  const eqlHeaderMatch = cleaned.match(/^(process|network|registry|file|dns|sysmon|security|any|sequence|authentication|email)\b/i)
-  if (!eqlHeaderMatch) {
-    warnings.push("Query does not start with a standard EQL event category (e.g., process, network, registry, file, sequence); treated as raw KQL filter.")
-  }
-
-  const extractedClauses = extractElkClauses(cleaned)
-  if (extractedClauses.length === 0) {
-    errors.push("No filter clauses found in query.")
+  if (parsed.type === "sequence" && parsed.stages.length > 1 && parsed.maxspanMs === undefined) {
+    warnings.push("The sequence has no maxspan, so its stages can match any distance apart.")
   }
 
   return {
     valid: errors.length === 0,
     errors,
     warnings,
-    extractedTechniques: extractMitreTechniquesFromText(cleaned),
-    extractedClauses,
+    extractedTechniques,
+    extractedClauses: collectClauses(parsed),
   }
 }
 
-export function compileElkToSigma(elkQuery: string, meta?: { title?: string; aptId?: string; phaseId?: string }): ConversionResult {
-  const validation = validateElkQuery(elkQuery)
-  if (!validation.valid) {
-    return {
-      success: false,
-      output: "",
-      errors: validation.errors,
-      warnings: validation.warnings,
-      mitreTechniques: validation.extractedTechniques,
+type SigmaSelection = Record<string, unknown>
+
+/** Fields where Sigma expects the full path but ECS stores only the file name. */
+const NAME_TO_PATH_FIELD: Record<string, string> = {
+  "process.name": "Image",
+  "process.parent.name": "ParentImage",
+  "process.parent_name": "ParentImage",
+  "parent.process.name": "ParentImage",
+}
+
+function literalValue(literal: Literal): string | number | boolean | null {
+  if (literal.kind === "null") return null
+  return literal.kind === "field" ? literal.name : literal.value
+}
+
+/** Splits `*x*` into the Sigma modifier and value that mean the same thing. */
+function fromWildcard(value: string): { modifier: string; value: string } {
+  const inner = value.replace(/^\*+|\*+$/g, "")
+  if (!inner || /[*?]/.test(inner)) return { modifier: "", value }
+  const leading = value.startsWith("*")
+  const trailing = value.endsWith("*")
+  if (leading && trailing) return { modifier: "|contains", value: inner }
+  if (trailing) return { modifier: "|startswith", value: inner }
+  if (leading) return { modifier: "|endswith", value: inner }
+  return { modifier: "", value }
+}
+
+function toSigmaSelections(field: string, op: string, literals: Literal[]): SigmaSelection[] {
+  const pathField = NAME_TO_PATH_FIELD[field.toLowerCase()]
+  const sigmaField = pathField || ECS_TO_SIGMA_FIELD[field] || field
+  const grouped = new Map<string, Array<string | number | boolean | null>>()
+
+  for (const literal of literals) {
+    let value = literalValue(literal)
+    let modifier = ""
+    if (typeof value === "string") {
+      if (op === ":" && !/[*?]/.test(value)) {
+        // An unwildcarded ":" matches anywhere in the value.
+        modifier = "|contains"
+      } else if (op === ":") {
+        const split = fromWildcard(value)
+        modifier = split.modifier
+        value = split.value
+      }
+      if (pathField && !value.includes("\\")) {
+        if (modifier === "") {
+          modifier = "|endswith"
+          value = `\\${value}`
+        } else if (modifier === "|startswith") {
+          modifier = "|contains"
+          value = `\\${value}`
+        }
+      }
     }
+    const key = `${sigmaField}${modifier}`
+    grouped.set(key, [...(grouped.get(key) || []), value])
   }
 
-  const cleaned = elkQuery.replace(/^kql\s+/i, "").trim()
-  const catMatch = cleaned.match(/^(process|network|registry|file|dns|sysmon|security|any)\s+where\s+([\s\S]+)$/i)
-  const category = catMatch ? catMatch[1].toLowerCase() : "process"
-  const body = catMatch ? catMatch[2] : cleaned
+  return Array.from(grouped, ([key, values]) => ({ [key]: values.length === 1 ? values[0] : values }))
+}
 
-  const categoryToLogsource: Record<string, { category?: string; product: string; service?: string }> = {
-    process: { category: "process_creation", product: "windows" },
-    network: { category: "network_connection", product: "windows" },
-    registry: { category: "registry_set", product: "windows" },
-    file: { category: "file_event", product: "windows" },
-    dns: { category: "dns_query", product: "windows" },
-    sysmon: { product: "windows", service: "sysmon" },
-    security: { product: "windows", service: "security" },
-    any: { category: "ps_script", product: "windows" },
+class SigmaBuilder {
+  readonly selections: Record<string, SigmaSelection> = {}
+  private counter = 0
+
+  private add(selection: SigmaSelection): string {
+    this.counter++
+    const name = this.counter === 1 ? "selection" : `selection_${this.counter}`
+    this.selections[name] = selection
+    return name
   }
 
-  const selection: Record<string, unknown> = {}
-  const filter: Record<string, unknown> = {}
-
-  const rawClauses = body
-    .split(/\s+and\s+/i)
-    .map((c) => c.trim())
-    .filter(Boolean)
-
-  for (const rawClause of rawClauses) {
-    const isNegated = /^not\s+/i.test(rawClause)
-    const clause = rawClause.replace(/^not\s+/i, "").replace(/^\(+|\)+$/g, "").trim()
-    const target = isNegated ? filter : selection
-
-    const inMatch = clause.match(/^([\w.]+)\s+in\s+\(([^)]+)\)$/i)
-    if (inMatch) {
-      const sigmaField = ECS_TO_SIGMA_FIELD[inMatch[1]] || inMatch[1]
-      const vals = inMatch[2]
-        .split(",")
-        .map((v) => v.trim().replace(/^["']|["']$/g, ""))
-        .map((v) => (/^\d+$/.test(v) ? Number(v) : v))
-      target[sigmaField] = vals
-      continue
-    }
-
-    const colonListMatch = clause.match(/^([\w.]+)\s*:\s*\(([^)]+)\)$/i)
-    if (colonListMatch) {
-      const sigmaField = ECS_TO_SIGMA_FIELD[colonListMatch[1]] || colonListMatch[1]
-      const vals = colonListMatch[2].split(",").map((v) => v.trim().replace(/^["']|["']$/g, ""))
-      const cleanVals = vals.map((v) => v.replace(/^\*|\*$/g, ""))
-      const allContains = vals.every((v) => v.startsWith("*") && v.endsWith("*"))
-      const key = allContains ? `${sigmaField}|contains` : sigmaField
-      target[key] = cleanVals
-      continue
-    }
-
-    const predMatch = clause.match(/^([\w.]+)\s*(==|!=|:)\s*(.+)$/)
-    if (predMatch) {
-      const [, field, op, rawVal] = predMatch
-      const sigmaField = ECS_TO_SIGMA_FIELD[field] || field
-      const unquoted = rawVal.trim().replace(/^["']|["']$/g, "")
-      const dest = op === "!=" ? filter : target
-      if (unquoted.startsWith("*") && unquoted.endsWith("*") && unquoted.length > 2) {
-        dest[`${sigmaField}|contains`] = unquoted.slice(1, -1)
-      } else if (unquoted.endsWith("*") && !unquoted.startsWith("*")) {
-        dest[`${sigmaField}|startswith`] = unquoted.slice(0, -1)
-      } else if (unquoted.startsWith("*") && !unquoted.endsWith("*")) {
-        dest[`${sigmaField}|endswith`] = unquoted.slice(1)
-      } else {
-        dest[sigmaField] = /^\d+$/.test(unquoted) ? Number(unquoted) : unquoted
+  build(expr: Expr): string {
+    switch (expr.type) {
+      case "and": {
+        // Conditions on different fields share one selection, as in hand-written Sigma.
+        const merged: SigmaSelection = {}
+        const parts: string[] = []
+        for (const item of expr.items) {
+          const single = this.toSelection(item)
+          const [key] = single ? Object.keys(single) : []
+          if (single && !(key in merged)) Object.assign(merged, single)
+          else parts.push(this.build(item))
+        }
+        if (Object.keys(merged).length > 0) parts.unshift(this.add(merged))
+        return parts.length === 1 ? parts[0] : `(${parts.join(" and ")})`
+      }
+      case "or":
+        return `(${expr.items.map((item) => this.build(item)).join(" or ")})`
+      case "not":
+        return `not ${this.build(expr.item)}`
+      case "scoped":
+        throw new SigmaCompileError("A Sigma rule covers one event category. Split this query into one rule per category.")
+      case "constant":
+        throw new SigmaCompileError(`"${expr.text}" has no Sigma equivalent.`)
+      default: {
+        const negated = (expr.type === "compare" && expr.op === "!=") || (expr.type === "list" && expr.negated)
+        const selections = this.predicateSelections(expr)
+        const names = selections.map((selection) => this.add(selection))
+        const joined = names.length === 1 ? names[0] : `(${names.join(" or ")})`
+        return negated ? `not ${joined}` : joined
       }
     }
   }
 
-  if (Object.keys(selection).length === 0) {
-    selection.CommandLine = "*"
-    validation.warnings.push("Some complex clauses could not be mapped 1:1 and were generalized in Sigma detection.")
+  private toSelection(expr: Expr): SigmaSelection | null {
+    if (expr.type !== "compare" && expr.type !== "list" && expr.type !== "regex" && expr.type !== "cidr") return null
+    if (expr.type === "compare" && expr.op === "!=") return null
+    if (expr.type === "list" && expr.negated) return null
+    const selections = this.predicateSelections(expr)
+    return selections.length === 1 ? selections[0] : null
   }
 
-  const detection: Record<string, unknown> = { selection }
-  if (Object.keys(filter).length > 0) {
-    detection.filter = filter
-    detection.condition = "selection and not filter"
-  } else {
-    detection.condition = "selection"
+  private predicateSelections(
+    expr: Extract<Expr, { type: "compare" | "list" | "regex" | "cidr" }>,
+  ): SigmaSelection[] {
+    const sigmaField = ECS_TO_SIGMA_FIELD[expr.field] || expr.field
+    const unwrap = (values: string[]) => (values.length === 1 ? values[0] : values)
+    if (expr.type === "regex") return [{ [`${sigmaField}|re`]: unwrap(expr.patterns) }]
+    if (expr.type === "cidr") return [{ [`${sigmaField}|cidr`]: unwrap(expr.ranges) }]
+    if (expr.type === "list") return toSigmaSelections(expr.field, expr.op, expr.values)
+
+    const numeric = { ">": "gt", ">=": "gte", "<": "lt", "<=": "lte" }[expr.op as string]
+    if (numeric) {
+      if (expr.value.kind !== "number") {
+        throw new SigmaCompileError(`Sigma cannot compare two fields ("${expr.text}").`)
+      }
+      return [{ [`${sigmaField}|${numeric}`]: expr.value.value }]
+    }
+    return toSigmaSelections(expr.field, expr.op, [expr.value])
+  }
+}
+
+const CATEGORY_TO_LOGSOURCE: Record<string, NonNullable<SigmaDocument["logsource"]>> = {
+  process: { category: "process_creation", product: "windows" },
+  network: { category: "network_connection", product: "windows" },
+  registry: { category: "registry_set", product: "windows" },
+  file: { category: "file_event", product: "windows" },
+  library: { category: "image_load", product: "windows" },
+  dns: { category: "dns_query", product: "windows" },
+  authentication: { category: "authentication" },
+  sysmon: { product: "windows", service: "sysmon" },
+  security: { product: "windows", service: "security" },
+  any: { product: "windows" },
+}
+
+export function compileElkToSigma(
+  elkQuery: string,
+  meta?: { title?: string; aptId?: string; phaseId?: string },
+): ConversionResult {
+  const validation = validateElkQuery(elkQuery)
+  const failure = (errors: string[]): ConversionResult => ({
+    success: false,
+    output: "",
+    errors,
+    warnings: validation.warnings,
+    mitreTechniques: validation.extractedTechniques,
+  })
+  if (!validation.valid) return failure(validation.errors)
+
+  const parsed = parseQuery(elkQuery)
+  if (parsed.type === "sequence") {
+    return failure(["Sequences correlate several events and cannot be written as a single Sigma rule."])
+  }
+  const logsource = CATEGORY_TO_LOGSOURCE[parsed.category]
+  if (!logsource) return failure([`Event category "${parsed.category}" has no Sigma log source.`])
+
+  const builder = new SigmaBuilder()
+  let condition: string
+  try {
+    condition = builder.build(parsed.where).replace(/^\((.*)\)$/, (whole, inner: string) =>
+      isWrapped(whole) ? inner : whole,
+    )
+  } catch (err) {
+    if (err instanceof SigmaCompileError) return failure([err.message])
+    throw err
   }
 
   const tags: string[] = []
   if (meta?.phaseId) tags.push(`attack.${meta.phaseId.replace("-cleanup", "")}`)
-  for (const t of validation.extractedTechniques) {
-    tags.push(`attack.${t.toLowerCase()}`)
-  }
+  const group = meta?.aptId && Object.entries(ATTACK_GROUPS).find(([, apt]) => apt === meta.aptId)?.[0]
+  if (group) tags.push(`attack.${group}`)
+  for (const t of validation.extractedTechniques) tags.push(`attack.${t.toLowerCase()}`)
 
   const today = new Date().toISOString().split("T")[0]
   const sigmaDoc: SigmaDocument = {
-    title: meta?.title || `Converted ${category.toUpperCase()} Detection Rule`,
+    title: meta?.title || `Converted ${parsed.category.toUpperCase()} Detection Rule`,
     id: crypto.randomUUID(),
     status: "experimental",
     description: `Compiled from ELK query${meta?.aptId ? ` for ${meta.aptId.toUpperCase()}` : ""}`,
@@ -696,8 +840,8 @@ export function compileElkToSigma(elkQuery: string, meta?: { title?: string; apt
     date: today,
     modified: today,
     ...(tags.length > 0 ? { tags } : {}),
-    logsource: categoryToLogsource[category] || { category: "process_creation", product: "windows" },
-    detection,
+    logsource,
+    detection: { ...builder.selections, condition },
     level: "medium",
   }
 
@@ -711,4 +855,52 @@ export function compileElkToSigma(elkQuery: string, meta?: { title?: string; apt
     description: sigmaDoc.description,
     level: "medium",
   }
+}
+
+/** True when the first "(" is closed by the final ")". */
+function isWrapped(text: string): boolean {
+  let depth = 0
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "(") depth++
+    if (text[i] === ")" && --depth === 0) return i === text.length - 1
+  }
+  return false
+}
+
+/** MITRE ATT&CK group IDs, as used in Sigma `attack.gXXXX` tags. */
+const ATTACK_GROUPS: Record<string, AptId> = {
+  g0016: "apt29",
+  g0007: "apt28",
+  g0045: "apt10",
+  g1017: "volt-typhoon",
+  g0049: "oilrig",
+}
+
+const TACTIC_TO_PHASE: Record<string, PhaseId> = {
+  reconnaissance: "reconnaissance",
+  "initial-access": "initial-access",
+  execution: "execution",
+  persistence: "persistence",
+  "privilege-escalation": "privilege-escalation",
+  "lateral-movement": "lateral-movement",
+  discovery: "discovery",
+  exfiltration: "exfiltration",
+  impact: "impact-cleanup",
+}
+
+/** Reads the lifecycle phase and actor from Sigma's `attack.*` tags. */
+export function attributionFromTags(tags?: string[]): { phaseId?: PhaseId; aptId?: AptId } {
+  const names = (Array.isArray(tags) ? tags : [])
+    .map((tag) => String(tag).toLowerCase())
+    .filter((tag) => tag.startsWith("attack."))
+    // SigmaHQ moved from attack.initial_access to attack.initial-access.
+    .map((tag) => tag.slice("attack.".length).replace(/_/g, "-"))
+  return {
+    phaseId: names.map((name) => TACTIC_TO_PHASE[name]).find(Boolean),
+    aptId: names.map((name) => ATTACK_GROUPS[name]).find(Boolean),
+  }
+}
+
+export function parseSigmaDocument(sigmaYaml: string): SigmaDocument {
+  return (yaml.load(sigmaYaml) || {}) as SigmaDocument
 }

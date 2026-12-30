@@ -1,22 +1,20 @@
-import type { DetectionRecord, SentinelStoreData } from "./types"
+import { aptIdToName } from "./data"
+import type { DetectionRecord } from "./types"
 
 export interface PictureBucket {
   label: string
   count: number
 }
 
-export interface SentinelPicture {
-  activeRules: number
-  detections: number
-  telemetryEvents: number
-  intelIndicators: number
-  emails: number
+export interface DetectionPicture {
   byStatus: PictureBucket[]
   byAttack: PictureBucket[]
   byPhase: PictureBucket[]
   byDay: PictureBucket[]
   byConfidence: PictureBucket[]
 }
+
+const CONFIDENCE_BANDS = ["Under 40", "40–69", "70–89", "90–100"]
 
 function countBy(items: string[]): PictureBucket[] {
   const map = new Map<string, number>()
@@ -30,19 +28,16 @@ function countBy(items: string[]): PictureBucket[] {
 }
 
 function confidenceBand(value: number) {
-  if (value < 40) return "Under 40"
-  if (value < 70) return "40–69"
-  if (value < 90) return "70–89"
-  return "90–100"
+  if (value < 40) return CONFIDENCE_BANDS[0]
+  if (value < 70) return CONFIDENCE_BANDS[1]
+  if (value < 90) return CONFIDENCE_BANDS[2]
+  return CONFIDENCE_BANDS[3]
 }
 
-export function pictureFromDetections(detections: DetectionRecord[]): Pick<
-  SentinelPicture,
-  "byStatus" | "byAttack" | "byPhase" | "byDay" | "byConfidence"
-> {
+export function pictureFromDetections(detections: DetectionRecord[]): DetectionPicture {
   return {
     byStatus: countBy(detections.map((d) => d.status)),
-    byAttack: countBy(detections.map((d) => d.aptId || d.attackName || "Unattributed")),
+    byAttack: countBy(detections.map((d) => d.aptId ? aptIdToName[d.aptId] : "Unattributed")),
     byPhase: countBy(detections.map((d) => d.phase || "Unassigned")),
     byDay: countBy(
       detections
@@ -50,18 +45,7 @@ export function pictureFromDetections(detections: DetectionRecord[]): Pick<
         .filter(Boolean),
     ).sort((a, b) => a.label.localeCompare(b.label)),
     byConfidence: countBy(detections.map((d) => confidenceBand(d.confidence))).sort((a, b) =>
-      a.label.localeCompare(b.label),
+      CONFIDENCE_BANDS.indexOf(a.label) - CONFIDENCE_BANDS.indexOf(b.label),
     ),
-  }
-}
-
-export function buildPicture(store: SentinelStoreData): SentinelPicture {
-  return {
-    activeRules: store.rules.filter((r) => r.status === "active").length,
-    detections: store.detections.length,
-    telemetryEvents: store.telemetryEvents.length,
-    intelIndicators: store.intelIndicators.length,
-    emails: store.emailOutbox.length,
-    ...pictureFromDetections(store.detections),
   }
 }

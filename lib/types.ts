@@ -8,6 +8,10 @@ export interface UserRecord {
   name: string
   role: UserRole
   passwordHash: string
+  /** Set while a seeded account still has its public development password. */
+  usesDefaultPassword?: boolean
+  /** Sessions issued before this moment are no longer valid. */
+  passwordChangedAt?: string
   createdAt: string
 }
 
@@ -16,12 +20,13 @@ export interface SessionPayload {
   email: string
   name: string
   role: UserRole
+  iat: number
   exp: number
 }
 
 export type RuleFormat = "elk" | "sigma"
 export type RuleSource = "builtin" | "github-sigma" | "manual"
-export type RuleStatus = "active" | "deprecated" | "pending"
+export type RuleStatus = "active" | "deprecated"
 
 export interface StoredRule {
   id: string
@@ -34,6 +39,8 @@ export interface StoredRule {
   sigmaYaml?: string
   source: RuleSource
   sourceRef?: string
+  /** Git blob SHA of the synced file, used to skip unchanged rules. */
+  sourceSha?: string
   status: RuleStatus
   level?: "low" | "medium" | "high" | "critical"
   mitreTechniques: string[]
@@ -56,6 +63,9 @@ export interface DetectionRecord {
   id: string
   dataOrigin?: "live" | "demo"
   ruleId: string
+  ruleTitle?: string
+  mitreTechniques?: string[]
+  eventIds?: string[]
   attackName: string
   aptId?: AptId
   phase: string
@@ -70,7 +80,9 @@ export interface DetectionRecord {
   ragCitations: RagCitation[]
   matchedClauses: string[]
   status: DetectionStatus
+  /** True only once SMTP accepted the message. */
   emailSent: boolean
+  emailStatus?: EmailOutboxEntry["status"]
   emailOutboxId?: string
   analystNotes?: string
   resolvedBy?: string
@@ -78,10 +90,25 @@ export interface DetectionRecord {
   updatedAt: string
 }
 
+export const TELEMETRY_CATEGORIES = [
+  "process",
+  "network",
+  "registry",
+  "file",
+  "library",
+  "email",
+  "security",
+  "sysmon",
+  "dns",
+  "authentication",
+] as const
+
+export type TelemetryCategory = (typeof TELEMETRY_CATEGORIES)[number]
+
 export interface TelemetryEvent {
   id: string
   timestamp: string
-  category: "process" | "network" | "registry" | "file" | "email" | "security" | "sysmon" | "dns" | "authentication"
+  category: TelemetryCategory
   deviceId: string
   userId?: string
   eventCode?: number
@@ -89,11 +116,15 @@ export interface TelemetryEvent {
   eventAction?: string
   processName?: string
   parentProcessName?: string
+  parentImagePath?: string
+  parentCommandLine?: string
   commandLine?: string
   sourceIp?: string
   destinationIp?: string
   destinationDomain?: string
+  sourcePort?: number
   destinationPort?: number
+  direction?: "inbound" | "outbound"
   sourceInternal?: boolean
   destinationInternal?: boolean
   bytesOut?: number
@@ -104,6 +135,7 @@ export interface TelemetryEvent {
   fileName?: string
   filePath?: string
   fileExtension?: string
+  fileHash?: string
   attachmentName?: string
   macroEnabled?: boolean
   logonType?: string
@@ -115,20 +147,20 @@ export interface TelemetryEvent {
 
 export interface IntelIndicator {
   id: string
-  source: "CISA-KEV" | "URLhaus" | "FeodoTracker" | "MITRE-ATTCK" | "OTX"
-  type: "cve" | "ip" | "domain" | "url" | "hash" | "technique"
+  source: "CISA-KEV" | "FeodoTracker" | "OTX"
+  type: "cve" | "ip" | "domain" | "url" | "hash"
   value: string
   title: string
   description: string
   severity: "low" | "medium" | "high" | "critical"
-  relatedApts: string[]
+  relatedApts: AptId[]
   publishedAt?: string
   fetchedAt: string
 }
 
 export interface SyncLogEntry {
   id: string
-  category: "github-sync" | "intel-pull" | "manual-rule" | "feedback" | "detection" | "email" | "elastic"
+  category: "github-sync" | "intel-pull" | "manual-rule" | "feedback" | "detection" | "email" | "elastic" | "account" | "settings"
   message: string
   status: "info" | "success" | "warning" | "error"
   timestamp: string
@@ -157,16 +189,32 @@ export interface EmailOutboxEntry {
   sentAt: string
 }
 
+export interface AutoSyncSettings {
+  enabled: boolean
+  intervalMinutes: number
+  repo: string
+  directory: string
+  /** Maximum number of new or changed rules to fetch per run. */
+  limit: number
+  includeIntel: boolean
+  lastRunAt?: string
+}
+
 export interface SentinelStoreData {
   version: number
   users: UserRecord[]
   rules: StoredRule[]
   detections: DetectionRecord[]
   telemetryEvents: TelemetryEvent[]
+  /** Lifetime count. `telemetryEvents` only retains the most recent events. */
+  telemetryTotal: number
   intelIndicators: IntelIndicator[]
   syncLogs: SyncLogEntry[]
   feedback: FeedbackEntry[]
   emailOutbox: EmailOutboxEntry[]
+  autoSync: AutoSyncSettings
+  /** Synced files that could not be compiled, as sourceRef -> blob SHA, so they are not retried until they change. */
+  sigmaSkips: Record<string, string>
   lastGithubSyncAt?: string
   lastIntelPullAt?: string
 }

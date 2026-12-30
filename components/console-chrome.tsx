@@ -1,6 +1,9 @@
 import Link from "next/link"
 import type { ReactNode } from "react"
 
+export const chromeLinkClass =
+  "inline-flex h-8 items-center rounded-md border border-border px-3 text-xs hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+
 export function StackMark() {
   return (
     <span aria-hidden className="flex flex-col gap-[3px]">

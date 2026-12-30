@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server"
-import { requireApiSession } from "@/lib/auth-server"
+import { requireApiUser } from "@/lib/auth-server"
 import { compileElkToSigma, compileSigmaToElk } from "@/lib/sigma-converter"
 
 export async function POST(request: Request) {
-  const auth = await requireApiSession()
+  const auth = await requireApiUser()
   if (auth.errorResponse) return auth.errorResponse
 
   try {

@@ -1,14 +1,15 @@
 "use client"
 
 import type React from "react"
-import { useRouter, useSearchParams } from "next/navigation"
-import { useState } from "react"
+import { useSearchParams } from "next/navigation"
+import { Suspense, useState } from "react"
 import Link from "next/link"
 
-export default function LoginPage() {
-  const router = useRouter()
+function Login() {
   const searchParams = useSearchParams()
-  const nextPath = searchParams.get("next") || "/dashboard"
+  const requestedPath = searchParams.get("next") || ""
+  // Only same-site paths: "//host" and "/\\host" would leave the site.
+  const nextPath = /^\/(?![/\\])/.test(requestedPath) ? requestedPath : "/dashboard"
 
   const [mode, setMode] = useState<"login" | "register">("login")
   const [name, setName] = useState("")
@@ -39,8 +40,8 @@ export default function LoginPage() {
         return
       }
 
-      router.push(nextPath.startsWith("/") ? nextPath : "/dashboard")
-      router.refresh()
+      // A full load, so nothing the router cached for a previous session is reused.
+      window.location.assign(nextPath)
     } catch {
       setError("Network error while contacting authentication service.")
       setLoading(false)
@@ -64,8 +65,8 @@ export default function LoginPage() {
             </h1>
             <p className="mt-1 text-sm text-muted-foreground">
               {mode === "login"
-                ? "Sign in with your verified SOC analyst credentials."
-                : "Register a new account with salted scrypt password hashing."}
+                ? "Sign in to the analyst console."
+                : "Create an analyst account."}
             </p>
           </div>
           <Link href="/" className="text-xs text-muted-foreground hover:text-foreground">
@@ -163,16 +164,17 @@ export default function LoginPage() {
             disabled={loading}
           >
             {loading
-              ? "Verifying session..."
+              ? "One moment..."
               : mode === "login"
                 ? "Sign in to Console"
                 : "Create Account"}
           </button>
         </form>
 
+        {process.env.NODE_ENV !== "production" && (
         <div className="mt-5 rounded-lg border bg-muted/40 p-3 text-xs text-muted-foreground space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <span className="font-medium text-foreground">Seeded Analyst Account</span>
+            <span className="font-medium text-foreground">Development account</span>
             <button
               type="button"
               onClick={fillDemoCredentials}
@@ -187,7 +189,16 @@ export default function LoginPage() {
             Password: Sentinel@2026!
           </div>
         </div>
+        )}
       </div>
     </main>
+  )
+}
+
+export default function LoginPage() {
+  return (
+    <Suspense fallback={null}>
+      <Login />
+    </Suspense>
   )
 }
