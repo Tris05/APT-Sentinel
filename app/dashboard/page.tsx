@@ -8,6 +8,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { IntroTab } from "@/components/dashboard/intro-tab"
 import { MonitoringDashboardTab } from "@/components/dashboard/monitoring-tab"
 import { AutoRuleUpdateTab } from "@/components/dashboard/auto-rule-tab"
+import { EventLogsTab } from "@/components/dashboard/event-logs-tab"
+import { NotificationBell } from "@/components/dashboard/notification-bell"
 import { AccountTab } from "@/components/dashboard/account-tab"
 import { api, type ClientUser } from "@/lib/client-api"
 
@@ -17,6 +19,7 @@ const TABS = {
     label: "Monitoring Dashboard",
     summary: "Ingest telemetry, inspect the evidence behind each alert, triage, and search Elasticsearch.",
   },
+  events: { label: "Event Logs", summary: "Collect logs from your Windows computers and search everything received." },
   apts: { label: "Top APT Attacks", summary: "Curated rule packs and response guidance for prevalent APT groups." },
   sources: { label: "Data Sources", summary: "The telemetry each detection needs, with MITRE data source IDs." },
   auto: {
@@ -86,12 +89,13 @@ function Dashboard() {
             </div>
           </nav>
 
-          <div className="flex items-center gap-2 text-xs">
+          <div className="ml-auto flex items-center gap-2 text-xs">
             {user && (
               <span className="hidden sm:inline text-muted-foreground">
                 {user.name} ({user.role})
               </span>
             )}
+            <NotificationBell onOpen={() => openTab("monitor")} />
             <button
               type="button"
               onClick={handleLogout}
@@ -126,6 +130,7 @@ function Dashboard() {
         {tab === "apts" && <TopAptsTab />}
         {tab === "sources" && <DataSourcesTab />}
         {tab === "monitor" && <MonitoringDashboardTab user={user} />}
+        {tab === "events" && <EventLogsTab user={user} />}
         {tab === "auto" && <AutoRuleUpdateTab user={user} />}
         {tab === "account" && <AccountTab user={user} onChanged={loadUser} />}
       </section>

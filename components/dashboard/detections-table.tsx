@@ -2,6 +2,7 @@
 
 import { Fragment, useState } from "react"
 import { ActionButton, Tag } from "@/components/dashboard/ui"
+import type { ExplainerStatus } from "@/lib/explainer"
 import { cn } from "@/lib/utils"
 import type { DetectionRecord, DetectionStatus } from "@/lib/types"
 
@@ -91,35 +92,74 @@ function NotesEditor({
   )
 }
 
+const providerNames = { openai: "OpenAI", ollama: "Ollama, on the server" }
+
+function Explanation({ row, ai, onExplain }: { row: DetectionRecord; ai?: ExplainerStatus; onExplain: () => void }) {
+  const pending = ai?.pendingIds.includes(row.id)
+  const error = ai?.errors[row.id]
+  return (
+    <div className="space-y-2 rounded-md border bg-background/70 p-3 lg:col-span-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 className="font-medium">AI explanation</h4>
+        {ai?.available && (
+          <ActionButton className="h-7 px-2 text-[11px]" disabled={pending} onClick={onExplain}>
+            {pending ? "Writing..." : row.aiSummary ? "Write again" : "Explain with AI"}
+          </ActionButton>
+        )}
+      </div>
+      {row.aiSummary && (
+        <>
+          <p className="max-w-prose whitespace-pre-line break-words text-sm">{row.aiSummary}</p>
+          <p className="text-[11px] text-muted-foreground">Written by {row.aiModel}. Check it against the evidence below.</p>
+        </>
+      )}
+      {!row.aiSummary && !pending && (
+        <p className="text-muted-foreground">
+          {ai?.available
+            ? `Uses ${ai.model} (${providerNames[ai.provider!]}).`
+            : "No AI model is available. Start Ollama on the server, or set OPENAI_API_KEY."}
+        </p>
+      )}
+      {error && !pending && <p className="text-red-300">{error}</p>}
+    </div>
+  )
+}
+
 function Evidence({
   row,
+  ai,
   busy,
+  onExplain,
   onSaveNotes,
 }: {
   row: DetectionRecord
+  ai?: ExplainerStatus
   busy: boolean
+  onExplain: () => void
   onSaveNotes: (notes: string) => void
 }) {
   const facts: Array<[string, string | undefined]> = [
     ["Rule", row.ruleTitle ? `${row.ruleTitle} (${row.ruleId})` : row.ruleId],
     ["Detected", new Date(row.createdAt).toLocaleString()],
+    ["Last seen", row.lastSeenAt && `${new Date(row.lastSeenAt).toLocaleString()}, ${row.occurrences} times in total`],
     ["Process", row.processName],
     ["Command", row.commandLine],
     ["Source", row.sourceIp],
     ["Destination", row.destinationIp],
     ["Correlated events", row.eventIds && row.eventIds.length > 1 ? String(row.eventIds.length) : undefined],
-    ["Explanation", row.ragMode === "llm-rag" ? "Written by the configured LLM" : "Generated locally"],
+    ["Rule summary", row.aiSummary ? row.summary : undefined],
     ["Last triaged by", row.resolvedBy],
   ]
   return (
     <div className="grid gap-5 text-xs lg:grid-cols-2">
+      <Explanation row={row} ai={ai} onExplain={onExplain} />
       <div className="space-y-4">
         <dl className="grid grid-cols-[110px_1fr] gap-x-3 gap-y-1">
           {facts.map(([label, value]) =>
             value ? (
               <Fragment key={label}>
                 <dt className="text-muted-foreground">{label}</dt>
-                <dd className="break-all">{value}</dd>
+                <dd className="break-words [overflow-wrap:anywhere]">{value}</dd>
               </Fragment>
             ) : null,
           )}
@@ -155,20 +195,24 @@ function Evidence({
 
 export function DetectionsTable({
   rows,
+  ai,
   loading,
   emptyMessage,
   busyId,
   onAction,
   onSendEmail,
   onSaveNotes,
+  onExplain,
 }: {
   rows: DetectionRecord[]
+  ai?: ExplainerStatus
   loading: boolean
   emptyMessage: string
   busyId: string | null
   onAction: (id: string, action: DetectionAction) => void
   onSendEmail: (id: string) => void
   onSaveNotes: (id: string, notes: string) => void
+  onExplain: (id: string) => void
 }) {
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [limit, setLimit] = useState(PAGE_SIZE)
@@ -212,6 +256,7 @@ export function DetectionsTable({
                         {r.dataOrigin === "demo" && (
                           <Tag className="border-amber-500/40 uppercase text-amber-300">Demo</Tag>
                         )}
+                        {(r.occurrences ?? 1) > 1 && <Tag>Seen {r.occurrences} times</Tag>}
                         {r.mitreTechniques?.map((t) => (
                           <Tag key={t} className="font-mono">
                             {t}
@@ -225,7 +270,7 @@ export function DetectionsTable({
                       <ConfidenceBar value={r.confidence} />
                     </td>
                     <td className="min-w-72 max-w-md px-3 py-2.5">
-                      <p className="line-clamp-4 break-words">{r.summary}</p>
+                      <p className="line-clamp-4 break-words">{r.aiSummary ?? r.summary}</p>
                       <button
                         type="button"
                         aria-expanded={expanded}
@@ -273,7 +318,13 @@ export function DetectionsTable({
                   {expanded && (
                     <tr className="border-b bg-muted/20">
                       <td colSpan={8} className="p-4">
-                        <Evidence row={r} busy={busy} onSaveNotes={(notes) => onSaveNotes(r.id, notes)} />
+                        <Evidence
+                          row={r}
+                          ai={ai}
+                          busy={busy}
+                          onExplain={() => onExplain(r.id)}
+                          onSaveNotes={(notes) => onSaveNotes(r.id, notes)}
+                        />
                       </td>
                     </tr>
                   )}

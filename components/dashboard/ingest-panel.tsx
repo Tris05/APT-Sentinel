@@ -12,6 +12,9 @@ export function describeIngest(result: IngestResult): NoticeState {
   const parts = [
     `Evaluated ${plural(result.evaluatedEvents, "event")} against ${plural(result.rulesChecked, "active rule")}: ${plural(result.detectionsTriggered, "detection")}.`,
   ]
+  if (result.repeatedDetections > 0) {
+    parts.push(`${plural(result.repeatedDetections, "repeat")} added to existing detections.`)
+  }
   if (result.emailsSent > 0) parts.push(`${plural(result.emailsSent, "alert email")} sent.`)
   if (result.emailsQueued > 0) {
     parts.push(`${plural(result.emailsQueued, "alert email")} kept in the local outbox, because SMTP is not configured.`)

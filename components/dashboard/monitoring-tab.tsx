@@ -8,6 +8,7 @@ import { ThreatPicture } from "@/components/dashboard/threat-picture"
 import { ActionButton, Notice, Tag, type NoticeState } from "@/components/dashboard/ui"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { api, type ClientUser } from "@/lib/client-api"
+import type { ExplainerStatus } from "@/lib/explainer"
 import type { DetectionPicture } from "@/lib/picture"
 import type { DetectionRecord, DetectionStatus, EmailOutboxEntry } from "@/lib/types"
 
@@ -19,6 +20,8 @@ interface MonitoringData {
   telemetryCount: number
   activeRuleCount: number
   intelCount: number
+  blocklistCount: number
+  ai: ExplainerStatus
 }
 
 const POLL_MS = 10_000
@@ -93,6 +96,13 @@ export function MonitoringDashboardTab({ user }: { user: ClientUser | null }) {
     setBusyId(null)
   }
 
+  async function explain(id: string) {
+    setNotice(null)
+    const { error } = await api(`/api/detections/${id}/explain`, { method: "POST" })
+    if (error) setNotice({ tone: "error", text: error })
+    await load()
+  }
+
   async function removeDemo() {
     const { data: removed, error } = await api<{ removed: number }>("/api/detections", { method: "DELETE" })
     setNotice(removed ? { tone: "ok", text: `Removed ${removed.removed} demo detections.` } : { tone: "error", text: error })
@@ -122,7 +132,11 @@ export function MonitoringDashboardTab({ user }: { user: ClientUser | null }) {
         />
         <Metric label="Active rules" value={data?.activeRuleCount ?? 0} />
         <Metric label="Events evaluated" value={data?.telemetryCount ?? 0} />
-        <Metric label="Threat indicators" value={data?.intelCount ?? 0} />
+        <Metric
+          label="Threat indicators"
+          value={data?.intelCount ?? 0}
+          note={data?.blocklistCount ? `and ${data.blocklistCount.toLocaleString()} on blocklists` : undefined}
+        />
         <Metric
           label="Alert emails sent"
           value={data?.emailCounts.sent ?? 0}
@@ -170,6 +184,7 @@ export function MonitoringDashboardTab({ user }: { user: ClientUser | null }) {
 
       <DetectionsTable
         rows={filtered}
+        ai={data?.ai}
         loading={!data && !loadError}
         emptyMessage={
           rows.length > 0
@@ -180,6 +195,7 @@ export function MonitoringDashboardTab({ user }: { user: ClientUser | null }) {
         onAction={(id, action) => void patchDetection(id, { action })}
         onSendEmail={(id) => void sendAlertEmail(id)}
         onSaveNotes={(id, analystNotes) => void patchDetection(id, { analystNotes })}
+        onExplain={(id) => void explain(id)}
       />
 
       {data && <ThreatPicture {...data.visualization} />}

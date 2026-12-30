@@ -1,9 +1,14 @@
 import { NextResponse } from "next/server"
 import { jsonError, readJsonObject, requireApiUser } from "@/lib/auth-server"
+import { blocklistCounts, loadBlocklists } from "@/lib/blocklists"
 import { isAptId, isPhaseId } from "@/lib/data"
 import { attributionFromTags, compileSigmaToElk, parseSigmaDocument, validateElkQuery, validateSigmaYaml } from "@/lib/sigma-converter"
+import { FEEDS, isFeedOn } from "@/lib/feed-catalog"
 import { appendSyncLog, readStore, updateStore } from "@/lib/store"
 import type { StoredRule } from "@/lib/types"
+
+/** The browser only lists the newest. All of them are used for matching. */
+const MAX_LISTED_INDICATORS = 200
 
 const LEVELS = ["low", "medium", "high", "critical"] as const
 
@@ -11,11 +16,22 @@ export async function GET() {
   const auth = await requireApiUser()
   if (auth.errorResponse) return auth.errorResponse
 
-  const store = await readStore()
+  const [store, { file: blocklists }] = await Promise.all([readStore(), loadBlocklists()])
+  const counts: Record<string, number> = { ...blocklistCounts(blocklists) }
+  for (const { source } of store.intelIndicators) counts[source] = (counts[source] ?? 0) + 1
+  const newest = [...store.intelIndicators].sort((a, b) =>
+    (b.publishedAt ?? b.fetchedAt).localeCompare(a.publishedAt ?? a.fetchedAt),
+  )
   return NextResponse.json({
     rules: store.rules,
     syncLogs: store.syncLogs,
-    intelIndicators: store.intelIndicators,
+    intelIndicators: newest.slice(0, MAX_LISTED_INDICATORS),
+    feeds: FEEDS.map((feed) => ({
+      id: feed.id,
+      on: isFeedOn(store.intelFeeds, feed),
+      missingKey: Boolean(feed.requires && !process.env[feed.requires]),
+      count: counts[feed.id] ?? 0,
+    })),
     feedback: store.feedback,
     lastGithubSyncAt: store.lastGithubSyncAt,
     lastIntelPullAt: store.lastIntelPullAt,

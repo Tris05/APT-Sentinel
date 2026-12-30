@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { RuleInventory } from "@/components/dashboard/rule-inventory"
+import { FeedsCard, type FeedState } from "@/components/dashboard/feeds-card"
 import { SyncCard } from "@/components/dashboard/sync-card"
 import { Notice, type NoticeState } from "@/components/dashboard/ui"
 import { api, type ClientUser } from "@/lib/client-api"
@@ -13,6 +14,7 @@ interface RulesState {
   rules: StoredRule[]
   syncLogs: SyncLogEntry[]
   intelIndicators: IntelIndicator[]
+  feeds: FeedState[]
   feedback: FeedbackEntry[]
   lastGithubSyncAt?: string
   lastIntelPullAt?: string
@@ -24,12 +26,8 @@ export function AutoRuleUpdateTab({ user }: { user: ClientUser | null }) {
   const [loadError, setLoadError] = useState<string | null>(null)
   const rules = state?.rules ?? []
   const syncLog = state?.syncLogs ?? []
-  const intel = state?.intelIndicators ?? []
   const feedbackList = state?.feedback ?? []
 
-  // Intel pull state
-  const [pullingIntel, setPullingIntel] = useState(false)
-  const [intelNotice, setIntelNotice] = useState<NoticeState | null>(null)
 
   // Manual rule state
   const [ruleTitle, setRuleTitle] = useState("")
@@ -64,29 +62,6 @@ export function AutoRuleUpdateTab({ user }: { user: ClientUser | null }) {
   useEffect(() => {
     void loadState()
   }, [loadState])
-
-  async function pullIntel() {
-    setPullingIntel(true)
-    setIntelNotice(null)
-    const { data, error } = await api<{
-      sourcesSucceeded: string[]
-      errors: string[]
-      totalRetrieved: number
-      addedCount: number
-    }>("/api/intel/pull", { method: "POST" })
-    if (!data) {
-      setIntelNotice({ tone: "error", text: error })
-    } else {
-      const summary = `Pulled ${data.totalRetrieved} indicators from ${data.sourcesSucceeded.join(" and ")} (${data.addedCount} new).`
-      setIntelNotice(
-        data.errors.length > 0
-          ? { tone: "warn", text: `${summary} Not available: ${data.errors.join("; ")}` }
-          : { tone: "ok", text: summary },
-      )
-    }
-    await loadState()
-    setPullingIntel(false)
-  }
 
   async function runConversion(
     direction: "sigma-to-elk" | "elk-to-sigma",
@@ -202,47 +177,14 @@ export function AutoRuleUpdateTab({ user }: { user: ClientUser | null }) {
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {state && <SyncCard settings={state.autoSync} lastSyncAt={state.lastGithubSyncAt} onChanged={loadState} />}
 
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-base">Threat intelligence (CISA KEV, Feodo Tracker, OTX)</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <button
-              type="button"
-              onClick={pullIntel}
-              disabled={pullingIntel}
-              className="inline-flex h-9 items-center rounded-md border px-3 text-xs hover:bg-accent disabled:opacity-50"
-            >
-              {pullingIntel ? "Pulling feeds..." : "Pull latest indicators"}
-            </button>
-            <span className="ml-3 text-xs text-muted-foreground">
-              {state?.lastIntelPullAt
-                ? `Last pulled ${new Date(state.lastIntelPullAt).toLocaleString()}`
-                : "Not pulled yet"}
-            </span>
-            <Notice notice={intelNotice} />
-            <div className="max-h-56 overflow-auto space-y-2 text-xs">
-              {intel.length === 0 ? (
-                <p className="text-muted-foreground">Indicators you pull are matched against every event you ingest.</p>
-              ) : (
-                intel.slice(0, 100).map((item) => (
-                  <div key={item.id} className="rounded border p-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono font-semibold">{item.value}</span>
-                      <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px]">
-                        {item.source} · {item.severity}
-                      </span>
-                    </div>
-                    <div className="text-muted-foreground mt-0.5">
-                      {item.title}
-                      {item.relatedApts.length > 0 && ` · ${item.relatedApts.map((id) => aptIdToName[id]).join(", ")}`}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </CardContent>
-        </Card>
+        {state && (
+          <FeedsCard
+            feeds={state.feeds}
+            indicators={state.intelIndicators}
+            lastPullAt={state.lastIntelPullAt}
+            onChanged={loadState}
+          />
+        )}
       </div>
 
       {/* Bidirectional Sigma <-> ELK Compiler Workbench */}

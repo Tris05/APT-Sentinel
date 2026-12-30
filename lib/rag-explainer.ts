@@ -124,52 +124,14 @@ function scoreChunk(
   return Number(score.toFixed(3))
 }
 
-async function tryLlmSynthesis(prompt: string): Promise<string | null> {
-  const openaiKey = process.env.OPENAI_API_KEY
-  if (openaiKey) {
-    try {
-      const res = await fetch("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${openaiKey}`,
-        },
-        body: JSON.stringify({
-          model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-          messages: [
-            {
-              role: "system",
-              content:
-                "You are a SOC threat analyst. Produce a concise 2-3 sentence detection summary grounded strictly in the provided rule clauses, telemetry evidence, and retrieved RAG citations.",
-            },
-            { role: "user", content: prompt },
-          ],
-          max_tokens: 180,
-          temperature: 0.2,
-        }),
-        signal: AbortSignal.timeout(6000),
-      })
-      if (res.ok) {
-        const json = (await res.json()) as {
-          choices?: Array<{ message?: { content?: string } }>
-        }
-        const content = json.choices?.[0]?.message?.content?.trim()
-        if (content) return content
-      }
-    } catch {
-      // Fallback cleanly to deterministic local RAG synthesis
-    }
-  }
-  return null
-}
-
-export async function generateRagExplanation(input: {
+/** Explains a detection from the rule, the event and the closest reference material. */
+export function generateRagExplanation(input: {
   rule: StoredRule
   event: TelemetryEvent
   matchedClauses: string[]
   matchedIntel: IntelIndicator[]
   allIntel: IntelIndicator[]
-}): Promise<{ summary: string; ragMode: "local-rag" | "llm-rag"; citations: RagCitation[] }> {
+}): { summary: string; citations: RagCitation[] } {
   const { rule, event, matchedClauses, matchedIntel, allIntel } = input
   const corpus = buildKnowledgeCorpus(allIntel)
 
@@ -235,25 +197,5 @@ export async function generateRagExplanation(input: {
 
   const deterministicSummary = `${rule.title}${techniqueTag} triggered on ${event.deviceId} via ${actorDesc} matching ${matchedClauses.length} rule clause(s): ${matchedClauses.slice(0, 2).join(" & ")}.${intelNote}${playbookNote}`
 
-  const llmPrompt = `Rule: ${rule.title}\nDevice: ${event.deviceId}\nMatched Clauses: ${matchedClauses.join("; ")}\nEvent: ${JSON.stringify(
-    {
-      category: event.category,
-      processName: event.processName,
-      commandLine: event.commandLine,
-      destinationIp: event.destinationIp,
-      destinationPort: event.destinationPort,
-      registryPath: event.registryPath,
-    },
-  )}\nRetrieved Context:\n${citations.map((c) => `- [${c.label}] ${c.excerpt}`).join("\n")}`
-
-  const llmResult = await tryLlmSynthesis(llmPrompt)
-  if (llmResult) {
-    return { summary: llmResult, ragMode: "llm-rag", citations }
-  }
-
-  return {
-    summary: deterministicSummary,
-    ragMode: "local-rag",
-    citations,
-  }
+  return { summary: deterministicSummary, citations }
 }

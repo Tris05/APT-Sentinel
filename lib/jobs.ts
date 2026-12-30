@@ -1,10 +1,11 @@
+import { blocklistCounts, saveBlocklists } from "./blocklists"
 import { fetchAndCompileGithubSigmaRules, pullLiveThreatIntel } from "./feeds"
 import { appendSyncLog, readStore, updateStore } from "./store"
 
-const MAX_INDICATORS = 1000
+const MAX_INDICATORS = 6000
 
 /** Feeds that publish a full snapshot, so anything missing from the latest pull is stale. */
-const SNAPSHOT_SOURCES = new Set(["CISA-KEV", "FeodoTracker"])
+const SNAPSHOT_SOURCES = new Set(["CISA-KEV", "FeodoTracker", "CIRCL", "Botvrij", "OpenPhish"])
 
 export async function runGithubSync(input: { repo?: string; directory?: string; limit?: number; actor: string }) {
   try {
@@ -81,24 +82,41 @@ export async function runGithubSync(input: { repo?: string; directory?: string; 
 }
 
 export async function runIntelPull(actor: string) {
-  const pull = await pullLiveThreatIntel()
+  const { intelFeeds, intelVersions } = await readStore()
+  const pull = await pullLiveThreatIntel(intelFeeds, intelVersions)
+  const replaced = new Set(pull.sourcesSucceeded.filter((source) => !pull.unchanged.includes(source)))
 
-  return updateStore((store) => {
+  return updateStore(async (store) => {
     const existingIds = new Set(store.intelIndicators.map((i) => i.id))
-    const incomingIds = new Set(pull.indicators.map((i) => i.id))
-    const addedCount = pull.indicators.filter((i) => !existingIds.has(i.id)).length
+    const incoming = [...new Map(pull.indicators.map((i) => [i.id, i])).values()]
+    const incomingIds = new Set(incoming.map((i) => i.id))
+    const addedCount = incoming.filter((i) => !existingIds.has(i.id)).length
     const kept = store.intelIndicators.filter(
-      (i) => !incomingIds.has(i.id) && !(SNAPSHOT_SOURCES.has(i.source) && pull.sourcesSucceeded.includes(i.source)),
+      (i) => !incomingIds.has(i.id) && !(SNAPSHOT_SOURCES.has(i.source) && replaced.has(i.source)),
     )
-    store.intelIndicators = [...pull.indicators, ...kept].slice(0, MAX_INDICATORS)
+    store.intelIndicators = [...incoming, ...kept].slice(0, MAX_INDICATORS)
+
+    let listed = 0
+    if (pull.blocklists.length > 0) {
+      await saveBlocklists((file) => {
+        for (const list of pull.blocklists) file[list.source] = list
+      })
+      const counts = blocklistCounts(Object.fromEntries(pull.blocklists.map((list) => [list.source, list])))
+      listed = Object.values(counts).reduce((sum, count) => sum + count, 0)
+    }
+    store.intelVersions = { ...store.intelVersions, ...pull.versions }
 
     const succeeded = pull.sourcesSucceeded.length > 0
     if (succeeded) store.lastIntelPullAt = new Date().toISOString()
+    const notes = [
+      listed > 0 && `${listed.toLocaleString("en-US")} blocklist entries`,
+      pull.unchanged.length > 0 && `no change in ${pull.unchanged.join(", ")}`,
+    ].filter(Boolean)
     appendSyncLog(store, {
       category: "intel-pull",
-      message: `Threat Intel Pull [${pull.sourcesSucceeded.join(", ") || "none"}]: retrieved ${pull.indicators.length} indicator(s), ${addedCount} new${
-        pull.errors.length > 0 ? `; errors: ${pull.errors.join(" | ")}` : ""
-      }.`,
+      message: `Threat Intel Pull [${pull.sourcesSucceeded.join(", ") || "none"}]: retrieved ${incoming.length} indicator(s), ${addedCount} new${
+        notes.length > 0 ? `; ${notes.join("; ")}` : ""
+      }${pull.errors.length > 0 ? `; errors: ${pull.errors.join(" | ")}` : ""}.`,
       status: !succeeded ? "error" : pull.errors.length > 0 ? "warning" : "success",
       actor,
     })
@@ -106,7 +124,8 @@ export async function runIntelPull(actor: string) {
     return {
       sourcesSucceeded: pull.sourcesSucceeded,
       errors: pull.errors,
-      totalRetrieved: pull.indicators.length,
+      totalRetrieved: incoming.length,
+      blocklistEntries: listed,
       addedCount,
       pulledAt: store.lastIntelPullAt,
     }

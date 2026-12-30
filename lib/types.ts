@@ -12,6 +12,8 @@ export interface UserRecord {
   usesDefaultPassword?: boolean
   /** Sessions issued before this moment are no longer valid. */
   passwordChangedAt?: string
+  /** Detections up to this moment have been seen in the notification list. */
+  notificationsSeenAt?: string
   createdAt: string
 }
 
@@ -76,6 +78,9 @@ export interface DetectionRecord {
   commandLine?: string
   confidence: number
   summary: string
+  /** Written by a language model after the detection was saved. */
+  aiSummary?: string
+  aiModel?: string
   ragMode: "local-rag" | "llm-rag"
   ragCitations: RagCitation[]
   matchedClauses: string[]
@@ -86,6 +91,9 @@ export interface DetectionRecord {
   emailOutboxId?: string
   analystNotes?: string
   resolvedBy?: string
+  /** How often the same activity was seen. Missing means once. */
+  occurrences?: number
+  lastSeenAt?: string
   createdAt: string
   updatedAt: string
 }
@@ -122,6 +130,7 @@ export interface TelemetryEvent {
   sourceIp?: string
   destinationIp?: string
   destinationDomain?: string
+  url?: string
   sourcePort?: number
   destinationPort?: number
   direction?: "inbound" | "outbound"
@@ -145,9 +154,23 @@ export interface TelemetryEvent {
   raw?: Record<string, unknown>
 }
 
+export type IntelSource =
+  | "CISA-KEV"
+  | "FeodoTracker"
+  | "OTX"
+  | "CIRCL"
+  | "Botvrij"
+  | "OpenPhish"
+  | "Maltrail"
+  | "Spamhaus"
+  | "IPsum"
+  | "EmergingThreats"
+  | "CINS"
+  | "Blocklist.de"
+
 export interface IntelIndicator {
   id: string
-  source: "CISA-KEV" | "FeodoTracker" | "OTX"
+  source: IntelSource
   type: "cve" | "ip" | "domain" | "url" | "hash"
   value: string
   title: string
@@ -160,7 +183,7 @@ export interface IntelIndicator {
 
 export interface SyncLogEntry {
   id: string
-  category: "github-sync" | "intel-pull" | "manual-rule" | "feedback" | "detection" | "email" | "elastic" | "account" | "settings"
+  category: "github-sync" | "intel-pull" | "manual-rule" | "feedback" | "detection" | "email" | "elastic" | "account" | "settings" | "collector"
   message: string
   status: "info" | "success" | "warning" | "error"
   timestamp: string
@@ -200,6 +223,17 @@ export interface AutoSyncSettings {
   lastRunAt?: string
 }
 
+/** A computer allowed to send its logs. Only a hash of its token is kept. */
+export interface CollectorRecord {
+  id: string
+  name: string
+  tokenHash: string
+  createdBy: string
+  createdAt: string
+  lastSeenAt?: string
+  eventCount: number
+}
+
 export interface SentinelStoreData {
   version: number
   users: UserRecord[]
@@ -215,6 +249,11 @@ export interface SentinelStoreData {
   autoSync: AutoSyncSettings
   /** Synced files that could not be compiled, as sourceRef -> blob SHA, so they are not retried until they change. */
   sigmaSkips: Record<string, string>
+  collectors?: CollectorRecord[]
+  /** Feeds switched on or off by hand. Others use their default. */
+  intelFeeds?: Partial<Record<IntelSource, boolean>>
+  /** What was last pulled from feeds that can say whether they changed. */
+  intelVersions?: Partial<Record<IntelSource, string>>
   lastGithubSyncAt?: string
   lastIntelPullAt?: string
 }

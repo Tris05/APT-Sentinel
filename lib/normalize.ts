@@ -24,6 +24,7 @@ const STRING_FIELDS: Partial<Record<StringKey, string[]>> = {
   sourceIp: ["sourceIp", "source.ip", "SourceIp", "IpAddress"],
   destinationIp: ["destinationIp", "destination.ip", "DestinationIp"],
   destinationDomain: ["destinationDomain", "destination.domain", "dns.question.name", "url.domain", "DestinationHostname", "QueryName"],
+  url: ["url.full", "url.original"],
   registryPath: ["registryPath", "registry.path", "TargetObject"],
   registryValueData: ["registryValueData", "registry.data.strings", "Details"],
   registryAction: ["registryAction", "registry.action"],
@@ -134,7 +135,7 @@ function deriveCategory(source: Record<string, unknown>, event: Partial<Telemetr
   if (event.attachmentName) return "email"
   if (event.registryPath) return "registry"
   if (event.commandLine || event.processName || event.imagePath) return "process"
-  if (event.destinationIp || event.sourceIp) return "network"
+  if (event.destinationIp || event.sourceIp || event.url) return "network"
   if (event.destinationDomain) return "dns"
   if (event.fileName || event.filePath) return "file"
   return event.eventCode === undefined ? null : "security"
@@ -191,6 +192,9 @@ export function normalizeEvent(input: unknown): NormalizeResult {
     if (value !== undefined) Object.assign(fields, { [key]: value })
   }
 
+  // ECS has an object here, and APT Sentinel's own shape has text.
+  if (typeof source.url === "string" && source.url) fields.url = source.url.slice(0, MAX_TEXT)
+
   if (Object.keys(fields).every((key) => key === "deviceId" || key === "userId")) {
     return { error: "has no recognizable telemetry fields" }
   }
@@ -214,6 +218,11 @@ export function normalizeEvent(input: unknown): NormalizeResult {
 
   fields.fileHash ??= hashFromSysmon(source)
   if (!fields.processName && fields.imagePath && category !== "library") fields.processName = baseName(fields.imagePath)
+  // Windows Security events put a full path in ParentProcessName.
+  if (fields.parentProcessName && /[\\/]/.test(fields.parentProcessName)) {
+    fields.parentImagePath ??= fields.parentProcessName
+    fields.parentProcessName = baseName(fields.parentProcessName)
+  }
   if (!fields.parentProcessName && fields.parentImagePath) fields.parentProcessName = baseName(fields.parentImagePath)
   if (!fields.fileName && fields.filePath) fields.fileName = baseName(fields.filePath)
   if (!fields.fileExtension && fields.fileName?.includes(".")) fields.fileExtension = fields.fileName.split(".").pop()

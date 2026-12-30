@@ -1,6 +1,9 @@
+import { loadBlocklists, matchBlocklists, type BlocklistIndex } from "./blocklists"
 import { aptIdToName, phaseSlugToTitle } from "./data"
 import { evaluateRuleAgainstEvent, intelMatchConfidence, intelMatchRule, matchIntel } from "./detection-engine"
 import { dispatchAlertEmail } from "./email"
+import { archiveEvents } from "./event-log"
+import { explainNewDetections } from "./explainer"
 import { normalizeEvent } from "./normalize"
 import { generateRagExplanation } from "./rag-explainer"
 import { appendSyncLog, readStore, updateStore } from "./store"
@@ -8,9 +11,10 @@ import type { DetectionRecord, EmailOutboxEntry, IntelIndicator, StoredRule, Tel
 
 export const MAX_EVENTS_PER_REQUEST = 500
 /** Recent events are kept so that sequence rules can look back at them. */
-const RETAINED_EVENTS = 500
+const RETAINED_EVENTS = 1000
+/** The same activity within this time adds to its open detection instead of raising another. */
+const REPEAT_WINDOW_MS = 24 * 60 * 60 * 1000
 const MAX_EMAILS_PER_REQUEST = 20
-const EXPLANATION_CONCURRENCY = 5
 
 const SEVERITY_ORDER = { critical: 3, high: 2, medium: 1, low: 0 }
 
@@ -29,6 +33,8 @@ export interface IngestResult {
   rejected: Array<{ index: number; error: string }>
   rulesChecked: number
   detectionsTriggered: number
+  /** Matches that only repeated activity already covered by a detection. */
+  repeatedDetections: number
   emailsSent: number
   emailsQueued: number
   emailsFailed: number
@@ -59,18 +65,24 @@ function findMatches(
   rules: StoredRule[],
   intel: IntelIndicator[],
   priorEvents: TelemetryEvent[],
+  blocklists: BlocklistIndex,
 ): Match[] {
   const matches: Match[] = []
   const history = [...priorEvents]
   for (const event of events) {
     const before = matches.length
+    const listed = matchBlocklists(event, blocklists)
+    const listedIntel = listed.map((hit) => hit.indicator)
     for (const rule of rules) {
-      const result = evaluateRuleAgainstEvent(rule, event, intel, history)
+      const result = evaluateRuleAgainstEvent(rule, event, intel, history, listedIntel)
       if (result.matched) matches.push({ rule, event, ...result })
     }
     if (matches.length === before) {
       // Contact with a known-bad indicator is a detection even when no rule fires.
-      const hits = matchIntel(event, intel).sort((a, b) => SEVERITY_ORDER[b.severity] - SEVERITY_ORDER[a.severity])
+      const hits = [
+        ...matchIntel(event, intel),
+        ...listed.filter((hit) => hit.raisesAlert).map((hit) => hit.indicator),
+      ].sort((a, b) => SEVERITY_ORDER[b.severity] - SEVERITY_ORDER[a.severity])
       if (hits.length > 0) {
         matches.push({
           rule: intelMatchRule(hits[0]),
@@ -87,9 +99,27 @@ function findMatches(
   return matches
 }
 
-async function buildDetection(match: Match, intel: IntelIndicator[]): Promise<DetectionRecord> {
+/** Two matches with the same key are the same activity happening again. */
+function activityKey(ruleId: string, d: Pick<DetectionRecord, "deviceId" | "processName" | "commandLine" | "sourceIp" | "destinationIp">): string {
+  return JSON.stringify([ruleId, d.deviceId, d.processName, d.commandLine, d.sourceIp, d.destinationIp].map((v) => v ?? "")).toLowerCase()
+}
+
+/** Detections that repeated activity can be added to. A resolved one is over, so a repeat is news. */
+function openActivities(detections: DetectionRecord[]): Map<string, DetectionRecord> {
+  const cutoff = Date.now() - REPEAT_WINDOW_MS
+  const open = new Map<string, DetectionRecord>()
+  for (const detection of detections) {
+    if (detection.dataOrigin === "demo" || detection.status === "Resolved") continue
+    if (Date.parse(detection.lastSeenAt ?? detection.createdAt) < cutoff) continue
+    const key = activityKey(detection.ruleId, detection)
+    if (!open.has(key)) open.set(key, detection)
+  }
+  return open
+}
+
+function buildDetection(match: Match, intel: IntelIndicator[]): DetectionRecord {
   const { rule, event } = match
-  const rag = await generateRagExplanation({
+  const rag = generateRagExplanation({
     rule,
     event,
     matchedClauses: match.matchedClauses,
@@ -115,7 +145,7 @@ async function buildDetection(match: Match, intel: IntelIndicator[]): Promise<De
     commandLine: event.commandLine,
     confidence: match.confidence,
     summary: rag.summary,
-    ragMode: rag.ragMode,
+    ragMode: "local-rag",
     ragCitations: rag.citations,
     matchedClauses: match.matchedClauses,
     status: "Active",
@@ -127,7 +157,7 @@ async function buildDetection(match: Match, intel: IntelIndicator[]): Promise<De
 
 export async function ingestEvents(
   inputs: unknown[],
-  options: { actor: string; emailThreshold?: number },
+  options: { actor: string; emailThreshold?: number; collectorId?: string },
 ): Promise<IngestResult> {
   const rejected: IngestResult["rejected"] = []
   const normalized: TelemetryEvent[] = []
@@ -144,10 +174,23 @@ export async function ingestEvents(
     .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
 
   const activeRules = snapshot.rules.filter((r) => r.status === "active")
-  const matches = findMatches(events, activeRules, snapshot.intelIndicators, snapshot.telemetryEvents)
-  const detections = await mapWithLimit(matches, EXPLANATION_CONCURRENCY, (match) =>
-    buildDetection(match, snapshot.intelIndicators),
-  )
+  const { index: blocklists } = await loadBlocklists()
+  const matches = findMatches(events, activeRules, snapshot.intelIndicators, snapshot.telemetryEvents, blocklists)
+
+  const open = openActivities(snapshot.detections)
+  const detections: DetectionRecord[] = []
+  const repeats = new Map<string, number>()
+  for (const match of matches) {
+    const key = activityKey(match.rule.id, match.event)
+    const existing = open.get(key)
+    if (existing) {
+      repeats.set(existing.id, (repeats.get(existing.id) ?? 0) + 1)
+    } else {
+      const detection = buildDetection(match, snapshot.intelIndicators)
+      open.set(key, detection)
+      detections.push(detection)
+    }
+  }
 
   const threshold = options.emailThreshold ?? defaultEmailThreshold()
   const toEmail = detections
@@ -169,18 +212,33 @@ export async function ingestEvents(
     rejected,
     rulesChecked: activeRules.length,
     detectionsTriggered: detections.length,
+    repeatedDetections: [...repeats.values()].reduce((sum, count) => sum + count, 0),
     emailsSent: countEmails("sent"),
     emailsQueued: countEmails("queued"),
     emailsFailed: countEmails("failed"),
     detections,
   }
-  if (events.length === 0) return result
+  if (events.length === 0 && !options.collectorId) return result
 
   await updateStore((store) => {
+    const collector = store.collectors?.find((c) => c.id === options.collectorId)
+    if (collector) {
+      collector.lastSeenAt = new Date().toISOString()
+      collector.eventCount += events.length
+    }
+    if (events.length === 0) return
     store.telemetryEvents = [...events].reverse().concat(store.telemetryEvents).slice(0, RETAINED_EVENTS)
     store.telemetryTotal += events.length
     store.detections.unshift(...[...detections].reverse())
+    for (const detection of store.detections) {
+      const count = repeats.get(detection.id)
+      if (!count) continue
+      detection.occurrences = (detection.occurrences ?? 1) + count
+      detection.lastSeenAt = new Date().toISOString()
+    }
     store.emailOutbox.unshift(...emails)
+    // Collectors report every few seconds, which would bury everything else in the log.
+    if (options.collectorId && detections.length === 0) return
     appendSyncLog(store, {
       category: "detection",
       message: `Evaluated ${events.length} telemetry event(s) against ${activeRules.length} active rule(s): triggered ${detections.length} detection(s), ${result.emailsSent} alert email(s) sent, ${result.emailsQueued} queued locally, ${result.emailsFailed} failed.`,
@@ -188,5 +246,8 @@ export async function ingestEvents(
       actor: options.actor,
     })
   })
+  // Detections are saved by now, so neither of these may fail the request.
+  await archiveEvents(events).catch((err) => console.error("[apt-sentinel] Could not archive events:", err))
+  explainNewDetections(detections).catch((err) => console.error("[apt-sentinel] Could not queue explanations:", err))
   return result
 }

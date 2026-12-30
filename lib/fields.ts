@@ -84,6 +84,8 @@ const FIELD_READERS: Record<string, (e: TelemetryEvent) => unknown[]> = {
   "destination.domain": (e) => [e.destinationDomain],
   "destination.internal": (e) => isInternal(e.destinationInternal, e.destinationIp),
   "dns.question.name": (e) => [e.destinationDomain],
+  "url.full": (e) => [e.url],
+  "url.original": (e) => [e.url],
   "network.direction": directions,
   direction: directions,
   bytes_out: (e) => [e.bytesOut],

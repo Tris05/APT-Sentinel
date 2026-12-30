@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server"
 import { requireApiUser } from "@/lib/auth-server"
+import { blocklistCounts, loadBlocklists } from "@/lib/blocklists"
+import { explainerStatus } from "@/lib/explainer"
 import { pictureFromDetections } from "@/lib/picture"
 import { appendSyncLog, readStore, updateStore } from "@/lib/store"
 
@@ -7,7 +9,7 @@ export async function GET() {
   const auth = await requireApiUser()
   if (auth.errorResponse) return auth.errorResponse
 
-  const store = await readStore()
+  const [store, ai, { file: blocklists }] = await Promise.all([readStore(), explainerStatus(), loadBlocklists()])
   // Demo records left by older releases are listed, but never counted as activity.
   const live = store.detections.filter((d) => d.dataOrigin !== "demo")
   return NextResponse.json({
@@ -22,6 +24,8 @@ export async function GET() {
     telemetryCount: store.telemetryTotal,
     activeRuleCount: store.rules.filter((r) => r.status === "active").length,
     intelCount: store.intelIndicators.length,
+    blocklistCount: Object.values(blocklistCounts(blocklists)).reduce((sum, count) => sum + count, 0),
+    ai,
   })
 }
 

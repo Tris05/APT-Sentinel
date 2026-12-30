@@ -1,13 +1,14 @@
 import { randomBytes } from "node:crypto"
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
+import { readFile } from "node:fs/promises"
 import path from "node:path"
+import { writeFileAtomic } from "./atomic-file"
 import { aptRules, isPhaseId, phaseFromRuleTitle, phases, phaseSlugToTitle, type AptId } from "./data"
 import { hashPassword, verifyPassword } from "./password"
+import { DATA_DIR } from "./paths"
 import { extractMitreTechniquesFromText } from "./sigma-converter"
 import type { AutoSyncSettings, SentinelStoreData, StoredRule, SyncLogEntry, UserRecord } from "./types"
 
-const STORE_DIR = process.env.SENTINEL_DATA_DIR || path.join(process.cwd(), "data")
-const STORE_PATH = path.join(STORE_DIR, "sentinel-store.json")
+const STORE_PATH = path.join(DATA_DIR, "sentinel-store.json")
 const STORE_VERSION = 2
 
 const MAX_SYNC_LOGS = 200
@@ -183,25 +184,7 @@ async function loadStore(): Promise<SentinelStoreData> {
   return migrate(parsed)
 }
 
-async function writeStoreAtomic(data: SentinelStoreData): Promise<void> {
-  await mkdir(STORE_DIR, { recursive: true })
-  const tmpPath = `${STORE_PATH}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
-  await writeFile(tmpPath, JSON.stringify(data, null, 2), "utf-8")
-  for (let attempt = 1; ; attempt++) {
-    try {
-      await rename(tmpPath, STORE_PATH)
-      return
-    } catch (err) {
-      // On Windows, sync clients and antivirus briefly lock files they are reading.
-      const locked = ["EPERM", "EBUSY", "EACCES"].includes((err as NodeJS.ErrnoException).code || "")
-      if (!locked || attempt >= 8) {
-        await unlink(tmpPath).catch(() => {})
-        throw err
-      }
-      await new Promise((resolve) => setTimeout(resolve, 25 * attempt))
-    }
-  }
-}
+const writeStoreAtomic = (data: SentinelStoreData) => writeFileAtomic(STORE_PATH, JSON.stringify(data, null, 2))
 
 function withLock<T>(task: () => Promise<T>): Promise<T> {
   const run = (shared.__sentinelWriteLock ?? Promise.resolve()).then(task)

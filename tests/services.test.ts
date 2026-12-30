@@ -4,6 +4,7 @@ import { readFile, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { after, beforeEach, describe, it } from "node:test"
 import { resolveElasticTarget } from "../lib/elastic"
+import { FEEDS } from "../lib/feed-catalog"
 import { validateGithubSource } from "../lib/feeds"
 import { ingestEvents } from "../lib/ingest"
 import { runGithubSync, runIntelPull } from "../lib/jobs"
@@ -223,6 +224,8 @@ describe("threat intelligence and scheduling", () => {
   }
 
   it("drops addresses that left the feed and keeps going when one source fails", async () => {
+    const only = Object.fromEntries(FEEDS.map((feed) => [feed.id, feed.id === "FeodoTracker" || feed.id === "CISA-KEV"]))
+    await updateStore((store) => void (store.intelFeeds = only))
     mockIntel(["1.1.1.1", "2.2.2.2"])
     const first = await runIntelPull(actor)
     assert.deepEqual(first.sourcesSucceeded, ["FeodoTracker"])

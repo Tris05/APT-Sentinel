@@ -250,11 +250,30 @@ function indicatorRegex(ioc: IntelIndicator): RegExp {
   })
 }
 
+const normalizeUrl = (url: string) => url.toLowerCase().replace(/\/+$/, "")
+
+/** The host of a link to a whole site. A link to one page says nothing about the rest of its site. */
+function siteHost(url: string): string | null {
+  return url.match(/^https?:\/\/([^/?#:]+)(?::\d+)?\/?$/i)?.[1].toLowerCase() ?? null
+}
+
+const needles = new WeakMap<IntelIndicator, string>()
+
+function needleOf(ioc: IntelIndicator): string {
+  let needle = needles.get(ioc)
+  if (needle === undefined) {
+    needle = ioc.type === "url" ? normalizeUrl(ioc.value) : ioc.value.toLowerCase()
+    needles.set(ioc, needle)
+  }
+  return needle
+}
+
 export function matchIntel(event: TelemetryEvent, indicators: IntelIndicator[]): IntelIndicator[] {
   const haystack = [
     event.destinationIp,
     event.sourceIp,
     event.destinationDomain,
+    event.url,
     event.commandLine,
     event.fileName,
     event.fileHash,
@@ -265,10 +284,18 @@ export function matchIntel(event: TelemetryEvent, indicators: IntelIndicator[]):
     .join("\n")
   if (!haystack) return []
   const lower = haystack.toLowerCase()
+  const domain = event.destinationDomain?.toLowerCase()
 
   return indicators.filter((ioc) => {
-    if (!ioc.value || !lower.includes(ioc.value.toLowerCase())) return false
-    return ioc.type === "url" || indicatorRegex(ioc).test(haystack)
+    const needle = needleOf(ioc)
+    if (!needle) return false
+    if (ioc.type === "url") {
+      if (domain && siteHost(ioc.value) === domain) return true
+      // http://a.b/x must not match http://a.b/xyz.
+      const at = lower.indexOf(needle)
+      return at >= 0 && !/[\w.-]/.test(lower[at + needle.length] ?? "")
+    }
+    return lower.includes(needle) && indicatorRegex(ioc).test(haystack)
   })
 }
 
@@ -306,6 +333,8 @@ export function evaluateRuleAgainstEvent(
   event: TelemetryEvent,
   intelIndicators: IntelIndicator[],
   history: TelemetryEvent[] = [],
+  /** Indicators already known to match, such as blocklist hits. */
+  knownIntel: IntelIndicator[] = [],
 ): EvaluationResult {
   const query = parseCached(rule.elkQuery)
   if (!query) return NO_MATCH
@@ -323,7 +352,7 @@ export function evaluateRuleAgainstEvent(
     matchedClauses = result
   }
 
-  const matchedIntel = matchIntel(event, intelIndicators)
+  const matchedIntel = [...matchIntel(event, intelIndicators), ...knownIntel]
   return {
     matched: true,
     confidence: scoreConfidence(rule.level, matchedClauses.length, matchedIntel.length, rule.confidenceModifier),
@@ -331,6 +360,11 @@ export function evaluateRuleAgainstEvent(
     matchedIntel,
     eventIds,
   }
+}
+
+/** Runs a single-event query, for searching stored events. */
+export function queryMatchesEvent(query: EventQuery, event: TelemetryEvent): boolean {
+  return matchEvent(query, event) !== null
 }
 
 /** The implicit rule behind a detection raised by a threat-intelligence match alone. */

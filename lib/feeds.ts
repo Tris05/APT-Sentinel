@@ -1,6 +1,9 @@
 import { aptFromText, type AptId } from "./data"
 import { attributionFromTags, compileSigmaToElk, parseSigmaDocument } from "./sigma-converter"
-import type { IntelIndicator, StoredRule } from "./types"
+import { FEEDS, isFeedOn, type FeedChoices } from "./feed-catalog"
+import { OPEN_FEEDS, type FeedPull } from "./open-feeds"
+import type { Blocklist } from "./blocklists"
+import type { IntelIndicator, IntelSource, StoredRule } from "./types"
 
 const USER_AGENT = "APT-Sentinel/1.0"
 
@@ -153,7 +156,11 @@ export async function fetchAndCompileGithubSigmaRules(options: GithubSyncOptions
 
 export interface IntelPullResult {
   indicators: IntelIndicator[]
-  sourcesSucceeded: Array<IntelIndicator["source"]>
+  blocklists: Blocklist[]
+  sourcesSucceeded: IntelSource[]
+  /** Feeds that answered but have nothing new, so what is stored stays. */
+  unchanged: IntelSource[]
+  versions: Partial<Record<IntelSource, string>>
   errors: string[]
 }
 
@@ -260,26 +267,44 @@ async function pullOtx(apiKey: string, fetchedAt: string): Promise<IntelIndicato
   })
 }
 
-export async function pullLiveThreatIntel(): Promise<IntelPullResult> {
-  const fetchedAt = new Date().toISOString()
-  const otxKey = process.env.OTX_API_KEY
-  const pulls: Array<[IntelIndicator["source"], Promise<IntelIndicator[]>]> = [
-    ["CISA-KEV", pullCisaKev(fetchedAt)],
-    ["FeodoTracker", pullFeodoTracker(fetchedAt)],
-    ...(otxKey ? [["OTX", pullOtx(otxKey, fetchedAt)] as [IntelIndicator["source"], Promise<IntelIndicator[]>]] : []),
-  ]
+function pullFeed(source: IntelSource, fetchedAt: string, version?: string): Promise<FeedPull> {
+  if (source === "CISA-KEV") return pullCisaKev(fetchedAt).then((indicators) => ({ indicators }))
+  if (source === "FeodoTracker") return pullFeodoTracker(fetchedAt).then((indicators) => ({ indicators }))
+  if (source === "OTX") {
+    return pullOtx(process.env.OTX_API_KEY || "", fetchedAt).then((indicators) => ({ indicators }))
+  }
+  return OPEN_FEEDS[source]!(fetchedAt, version)
+}
 
-  const result: IntelPullResult = { indicators: [], sourcesSucceeded: [], errors: [] }
-  const settled = await Promise.allSettled(pulls.map(([, promise]) => promise))
+export async function pullLiveThreatIntel(
+  choices?: FeedChoices,
+  versions: Partial<Record<IntelSource, string>> = {},
+): Promise<IntelPullResult> {
+  const fetchedAt = new Date().toISOString()
+  const wanted = FEEDS.filter((feed) => isFeedOn(choices, feed) && (!feed.requires || process.env[feed.requires]))
+  const settled = await Promise.allSettled(wanted.map((feed) => pullFeed(feed.id, fetchedAt, versions[feed.id])))
+
+  const result: IntelPullResult = {
+    indicators: [],
+    blocklists: [],
+    sourcesSucceeded: [],
+    unchanged: [],
+    versions: {},
+    errors: [],
+  }
   settled.forEach((outcome, i) => {
-    const source = pulls[i][0]
-    if (outcome.status === "fulfilled") {
-      result.indicators.push(...outcome.value)
-      result.sourcesSucceeded.push(source)
-    } else {
-      const reason = outcome.reason
-      result.errors.push(`${source}: ${reason instanceof Error ? reason.message : String(reason)}`)
+    const { id, label } = wanted[i]
+    if (outcome.status === "rejected") {
+      const { reason } = outcome
+      result.errors.push(`${label}: ${reason instanceof Error ? reason.message : String(reason)}`)
+      return
     }
+    const pull = outcome.value
+    result.sourcesSucceeded.push(id)
+    if (pull.unchanged) result.unchanged.push(id)
+    if (pull.version) result.versions[id] = pull.version
+    if (pull.indicators) result.indicators.push(...pull.indicators)
+    if (pull.blocklist) result.blocklists.push(pull.blocklist)
   })
   return result
 }
