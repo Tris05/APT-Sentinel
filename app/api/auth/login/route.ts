@@ -1,38 +1,27 @@
-import { NextResponse } from "next/server"
-import { attachSessionCookie } from "@/lib/auth-server"
+import { jsonError, readJsonObject, respondWithSession } from "@/lib/auth-server"
 import { verifyPassword } from "@/lib/password"
-import { signSessionToken } from "@/lib/session"
+import { clearLoginFailures, loginRetryAfter, recordLoginFailure } from "@/lib/rate-limit"
 import { readStore } from "@/lib/store"
 
 export async function POST(request: Request) {
-  try {
-    const body = (await request.json()) as { email?: string; password?: string }
-    const email = (body.email || "").trim().toLowerCase()
-    const password = body.password || ""
+  const body = await readJsonObject<{ email: string; password: string }>(request)
+  const email = String(body?.email || "").trim().toLowerCase()
+  const password = String(body?.password || "")
+  if (!email || !password) return jsonError("Email and password are required.", 400)
 
-    if (!email || !password) {
-      return NextResponse.json({ error: "Email and password are required." }, { status: 400 })
-    }
-
-    const store = await readStore()
-    const user = store.users.find((u) => u.email.toLowerCase() === email)
-    if (!user || !verifyPassword(password, user.passwordHash)) {
-      return NextResponse.json({ error: "Invalid email or password." }, { status: 401 })
-    }
-
-    const token = await signSessionToken({
-      sub: user.id,
-      email: user.email,
-      name: user.name,
-      role: user.role,
-    })
-
-    const res = NextResponse.json({
-      user: { id: user.id, email: user.email, name: user.name, role: user.role },
-    })
-    attachSessionCookie(res, token)
-    return res
-  } catch {
-    return NextResponse.json({ error: "Invalid login request." }, { status: 400 })
+  const client = request.headers.get("x-forwarded-for")?.split(",")[0].trim() || "local"
+  const key = `${client}|${email}`
+  const retryAfter = loginRetryAfter(key)
+  if (retryAfter > 0) {
+    return jsonError(`Too many failed attempts. Try again in ${Math.ceil(retryAfter / 60)} minute(s).`, 429)
   }
+
+  const store = await readStore()
+  const user = store.users.find((u) => u.email.toLowerCase() === email)
+  if (!user || !verifyPassword(password, user.passwordHash)) {
+    recordLoginFailure(key)
+    return jsonError("Invalid email or password.", 401)
+  }
+  clearLoginFailures(key)
+  return respondWithSession(user)
 }

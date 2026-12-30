@@ -1,534 +1,232 @@
 "use client"
 
-import { Fragment, useCallback, useEffect, useState } from "react"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { useCallback, useEffect, useState } from "react"
+import { DetectionsTable, type DetectionAction } from "@/components/dashboard/detections-table"
+import { ElasticPanel } from "@/components/dashboard/elastic-panel"
+import { IngestPanel } from "@/components/dashboard/ingest-panel"
 import { ThreatPicture } from "@/components/dashboard/threat-picture"
-import type { PictureBucket } from "@/lib/picture"
+import { ActionButton, Notice, Tag, type NoticeState } from "@/components/dashboard/ui"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { api, type ClientUser } from "@/lib/client-api"
+import type { ExplainerStatus } from "@/lib/explainer"
+import type { DetectionPicture } from "@/lib/picture"
 import type { DetectionRecord, DetectionStatus, EmailOutboxEntry } from "@/lib/types"
 
-export function MonitoringDashboardTab() {
-  const [rows, setRows] = useState<DetectionRecord[]>([])
-  const [emailOutbox, setEmailOutbox] = useState<EmailOutboxEntry[]>([])
-  const [stats, setStats] = useState({ activeRuleCount: 0, telemetryCount: 0, intelCount: 0 })
-  const [visualization, setVisualization] = useState<{ byAttack: PictureBucket[]; byPhase: PictureBucket[]; byDay: PictureBucket[]; byConfidence: PictureBucket[]; byStatus: PictureBucket[] }>({ byAttack: [], byPhase: [], byDay: [], byConfidence: [], byStatus: [] })
-  const [loading, setLoading] = useState(true)
-  const [q, setQ] = useState("")
+interface MonitoringData {
+  detections: DetectionRecord[]
+  visualization: DetectionPicture
+  emailOutbox: EmailOutboxEntry[]
+  emailCounts: Record<EmailOutboxEntry["status"], number>
+  telemetryCount: number
+  activeRuleCount: number
+  intelCount: number
+  blocklistCount: number
+  ai: ExplainerStatus
+}
+
+const POLL_MS = 10_000
+
+function Metric({ label, value, note }: { label: string; value: number; note?: string }) {
+  return (
+    <Card className="lift">
+      <CardContent className="pb-4 pt-4">
+        <div className="text-xs text-muted-foreground">{label}</div>
+        <div className="mt-1 text-2xl font-semibold tabular-nums">{value.toLocaleString()}</div>
+        {note && <div className="mt-0.5 text-[11px] text-muted-foreground">{note}</div>}
+      </CardContent>
+    </Card>
+  )
+}
+
+export function MonitoringDashboardTab({ user }: { user: ClientUser | null }) {
+  const [data, setData] = useState<MonitoringData | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<NoticeState | null>(null)
+  const [search, setSearch] = useState("")
   const [statusFilter, setStatusFilter] = useState<"ALL" | DetectionStatus>("ALL")
   const [autoRefresh, setAutoRefresh] = useState(true)
-  const [expandedId, setExpandedId] = useState<string | null>(null)
+  const [showIngest, setShowIngest] = useState(false)
   const [busyId, setBusyId] = useState<string | null>(null)
 
-  // Telemetry ingestion state
-  const [showIngest, setShowIngest] = useState(false)
-  const [customEventJson, setCustomEventJson] = useState("")
-  const [ingestStatus, setIngestStatus] = useState<string | null>(null)
-  const [ingesting, setIngesting] = useState(false)
-
-  // Live Elasticsearch query state
-  const [elasticUrl, setElasticUrl] = useState("")
-  const [elasticIndex, setElasticIndex] = useState("logs-*,winlogbeat-*")
-  const [elasticQuery, setElasticQuery] = useState("process.name: powershell.exe")
-  const [elasticResult, setElasticResult] = useState<string | null>(null)
-  const [queryingElastic, setQueryingElastic] = useState(false)
-
-  const loadDetections = useCallback(async () => {
-    try {
-      const res = await fetch("/api/detections", { cache: "no-store" })
-      if (!res.ok) return
-      const data = (await res.json()) as {
-        detections: DetectionRecord[]
-        visualization: { byAttack: PictureBucket[]; byPhase: PictureBucket[]; byDay: PictureBucket[]; byConfidence: PictureBucket[]; byStatus: PictureBucket[] }
-        emailOutbox: EmailOutboxEntry[]
-        activeRuleCount: number
-        telemetryCount: number
-        intelCount: number
-      }
-      setRows(data.detections || [])
-      setVisualization({ byAttack: data.visualization?.byAttack ?? [], byPhase: data.visualization?.byPhase ?? [], byDay: data.visualization?.byDay ?? [], byConfidence: data.visualization?.byConfidence ?? [], byStatus: data.visualization?.byStatus ?? [] })
-      setEmailOutbox(data.emailOutbox || [])
-      setStats({
-        activeRuleCount: data.activeRuleCount || 0,
-        telemetryCount: data.telemetryCount || 0,
-        intelCount: data.intelCount || 0,
-      })
-    } finally {
-      setLoading(false)
-    }
+  const load = useCallback(async () => {
+    const result = await api<MonitoringData>("/api/detections")
+    if (result.data) setData(result.data)
+    setLoadError(result.error ?? null)
   }, [])
 
   useEffect(() => {
-    loadDetections()
-  }, [loadDetections])
+    void load()
+  }, [load])
 
   useEffect(() => {
     if (!autoRefresh) return
     const id = setInterval(() => {
-      loadDetections()
-    }, 10000)
+      if (!document.hidden) void load()
+    }, POLL_MS)
     return () => clearInterval(id)
-  }, [autoRefresh, loadDetections])
+  }, [autoRefresh, load])
 
-  async function updateDetectionStatus(id: string, action: "resolve" | "flag_fp" | "investigate") {
+  async function patchDetection(id: string, body: { action?: DetectionAction; analystNotes?: string }) {
     setBusyId(id)
-    try {
-      const res = await fetch(`/api/detections/${id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action }),
-      })
-      if (res.ok) {
-        const data = (await res.json()) as { detection: DetectionRecord }
-        setRows((prev) => prev.map((r) => (r.id === id ? data.detection : r)))
-      }
-    } finally {
-      setBusyId(null)
-    }
+    setNotice(null)
+    const { error } = await api(`/api/detections/${id}`, { method: "PATCH", body })
+    if (error) setNotice({ tone: "error", text: error })
+    await load()
+    setBusyId(null)
   }
 
   async function sendAlertEmail(id: string) {
     setBusyId(id)
-    try {
-      const res = await fetch("/api/alerts/email", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ detectionId: id }),
+    setNotice(null)
+    const { data: sent, error } = await api<{ email: EmailOutboxEntry }>("/api/alerts/email", {
+      method: "POST",
+      body: { detectionId: id },
+    })
+    if (!sent) setNotice({ tone: "error", text: error })
+    else if (sent.email.status === "sent") setNotice({ tone: "ok", text: `Alert sent to ${sent.email.to}.` })
+    else if (sent.email.status === "failed") {
+      setNotice({ tone: "error", text: `The mail server did not accept the alert: ${sent.email.error}` })
+    } else {
+      setNotice({
+        tone: "warn",
+        text: "SMTP is not configured, so the alert was recorded in the local outbox and nobody was emailed.",
       })
-      if (res.ok) {
-        await loadDetections()
-      }
-    } finally {
-      setBusyId(null)
     }
+    await load()
+    setBusyId(null)
   }
 
-  async function ingestTelemetry() {
-    setIngesting(true)
-    setIngestStatus(null)
-    try {
-      const parsed = JSON.parse(customEventJson)
-      const payload = { events: Array.isArray(parsed) ? parsed : [parsed] }
-      const res = await fetch("/api/telemetry/ingest", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      })
-      const data = (await res.json()) as {
-        error?: string
-        evaluatedEvents?: number
-        rulesChecked?: number
-        detectionsTriggered?: number
-        emailsDispatched?: number
-      }
-      if (!res.ok) {
-        setIngestStatus(`Error: ${data.error || "Ingestion failed"}`)
-      } else {
-        setIngestStatus(
-          `Evaluated ${data.evaluatedEvents} event(s) against ${data.rulesChecked} active rule(s): triggered ${data.detectionsTriggered} detection(s) and dispatched ${data.emailsDispatched} alert email(s).`,
-        )
-        await loadDetections()
-      }
-    } catch (err) {
-      setIngestStatus(`Invalid JSON payload: ${err instanceof Error ? err.message : String(err)}`)
-    } finally {
-      setIngesting(false)
-    }
+  async function explain(id: string) {
+    setNotice(null)
+    const { error } = await api(`/api/detections/${id}/explain`, { method: "POST" })
+    if (error) setNotice({ tone: "error", text: error })
+    await load()
   }
 
-  async function runElasticQuery() {
-    setQueryingElastic(true)
-    setElasticResult(null)
-    try {
-      const res = await fetch("/api/elastic/query", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          elasticUrl: elasticUrl.trim() || undefined,
-          index: elasticIndex.trim() || undefined,
-          query: elasticQuery.trim() || "*",
-        }),
-      })
-      const data = await res.json()
-      setElasticResult(JSON.stringify(data, null, 2))
-    } catch (err) {
-      setElasticResult(`Request error: ${err instanceof Error ? err.message : String(err)}`)
-    } finally {
-      setQueryingElastic(false)
-    }
+  async function removeDemo() {
+    const { data: removed, error } = await api<{ removed: number }>("/api/detections", { method: "DELETE" })
+    setNotice(removed ? { tone: "ok", text: `Removed ${removed.removed} demo detections.` } : { tone: "error", text: error })
+    await load()
   }
 
-  const filtered = rows.filter((r) => {
-    if (statusFilter !== "ALL" && r.status !== statusFilter) return false
-    const t = q.toLowerCase()
-    return (
-      r.attackName.toLowerCase().includes(t) ||
-      r.phase.toLowerCase().includes(t) ||
-      r.deviceId.toLowerCase().includes(t) ||
-      r.summary.toLowerCase().includes(t) ||
-      r.id.toLowerCase().includes(t)
-    )
-  })
-
-  function StatusPill({ status }: { status: DetectionStatus }) {
-    const color =
-      status === "Active"
-        ? "bg-green-600 text-white"
-        : status === "Resolved"
-          ? "bg-blue-600 text-white"
-          : status === "False Positive"
-            ? "bg-zinc-600 text-white"
-            : "bg-amber-500 text-black"
-    return (
-      <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${color}`}>
-        {status}
-      </span>
-    )
-  }
-
-  function ConfidenceBar({ value }: { value: number }) {
-    const clamped = Math.max(0, Math.min(100, value))
-    return (
-      <div className="w-28">
-        <div className="h-2 rounded bg-muted/60 overflow-hidden">
-          <div className="h-full bg-blue-600" style={{ width: `${clamped}%` }} />
-        </div>
-        <div className="mt-1 text-[11px] text-muted-foreground">{clamped}%</div>
-      </div>
-    )
-  }
+  const rows = data?.detections ?? []
+  const live = rows.filter((r) => r.dataOrigin !== "demo")
+  const hasDemo = live.length < rows.length
+  const term = search.trim().toLowerCase()
+  const filtered = rows.filter(
+    (r) =>
+      (statusFilter === "ALL" || r.status === statusFilter) &&
+      [r.id, r.attackName, r.ruleTitle, r.phase, r.deviceId, r.summary, r.analystNotes, ...(r.mitreTechniques ?? [])].some(
+        (value) => value?.toLowerCase().includes(term),
+      ),
+  )
+  const undelivered = data ? data.emailCounts.queued + data.emailCounts.failed : 0
 
   return (
-    <div className="space-y-6 animate-rise">
-      {/* Live metrics bar */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 animate-rise">
-          <Card className="lift">
-          <CardContent className="pt-4 pb-4">
-            <div className="text-xs text-muted-foreground">Active Detections</div>
-            <div className="text-2xl font-semibold mt-1">
-              {rows.filter((r) => r.status === "Active").length}
-            </div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="pt-4 pb-4">
-            <div className="text-xs text-muted-foreground">Active Engine Rules</div>
-            <div className="text-2xl font-semibold mt-1">{stats.activeRuleCount}</div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="pt-4 pb-4">
-            <div className="text-xs text-muted-foreground">Telemetry Events Evaluated</div>
-            <div className="text-2xl font-semibold mt-1">{stats.telemetryCount}</div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="pt-4 pb-4">
-            <div className="text-xs text-muted-foreground">Alert Emails Logged</div>
-            <div className="text-2xl font-semibold mt-1">{emailOutbox.length}</div>
-          </CardContent>
-        </Card>
+    <div className="space-y-6">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
+        <Metric
+          label="Active detections"
+          value={live.filter((r) => r.status === "Active").length}
+          note={hasDemo ? "Demo records are not counted" : undefined}
+        />
+        <Metric label="Active rules" value={data?.activeRuleCount ?? 0} />
+        <Metric label="Events evaluated" value={data?.telemetryCount ?? 0} />
+        <Metric
+          label="Threat indicators"
+          value={data?.intelCount ?? 0}
+          note={data?.blocklistCount ? `and ${data.blocklistCount.toLocaleString()} on blocklists` : undefined}
+        />
+        <Metric
+          label="Alert emails sent"
+          value={data?.emailCounts.sent ?? 0}
+          note={undelivered > 0 ? `${undelivered} not delivered` : undefined}
+        />
       </div>
 
-      {/* Controls */}
-      <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
+      <div className="flex flex-col items-start justify-between gap-3 lg:flex-row lg:items-center">
+        <div className="flex w-full flex-wrap items-center gap-2 lg:w-auto">
           <input
             type="search"
-            aria-label="Filter detections by attack, phase, device, or summary"
-            className="h-10 rounded-md border bg-background px-3 w-full md:w-72 text-sm"
-            placeholder="Search by ID, attack, phase, device, summary"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
+            aria-label="Search detections"
+            className="h-10 w-full rounded-md border bg-background px-3 text-sm md:w-80"
+            placeholder="Search attack, rule, device, technique..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
           />
           <select
-            aria-label="Filter by alert status"
+            aria-label="Filter by status"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value as "ALL" | DetectionStatus)}
             className="h-10 rounded-md border bg-background px-3 text-sm"
           >
-            <option value="ALL">All Statuses</option>
-            <option value="Active">Active</option>
-            <option value="Investigating">Investigating</option>
-            <option value="Resolved">Resolved</option>
-            <option value="False Positive">False Positive</option>
+            <option value="ALL">All statuses</option>
+            <option>Active</option>
+            <option>Investigating</option>
+            <option>Resolved</option>
+            <option>False Positive</option>
           </select>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-        <button
-            type="button"
-            onClick={() => setShowIngest((v) => !v)}
-            className="inline-flex h-9 items-center rounded-md border px-3 text-xs hover:bg-accent"
-          >
-            {showIngest ? "Hide Custom Log Ingest" : "Ingest Custom Telemetry"}
-          </button>
-          <label className="text-sm flex items-center gap-2 ml-2">
+        <div className="flex flex-wrap items-center gap-3">
+          {hasDemo && user?.role === "admin" && <ActionButton onClick={removeDemo}>Remove demo records</ActionButton>}
+          <ActionButton onClick={() => setShowIngest((v) => !v)} aria-expanded={showIngest}>
+            {showIngest ? "Hide ingest" : "Ingest telemetry"}
+          </ActionButton>
+          <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={autoRefresh} onChange={(e) => setAutoRefresh(e.target.checked)} />
-            Auto-poll (10s)
+            Refresh every 10s
           </label>
         </div>
       </div>
 
-      {ingestStatus && (
-        <div className="rounded-md border bg-muted/40 px-4 py-2.5 text-sm">
-          {ingestStatus}
-        </div>
-      )}
+      <Notice notice={loadError ? { tone: "error", text: loadError } : notice} />
+      {showIngest && <IngestPanel onIngested={load} />}
 
-      {showIngest && (
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-base">Custom Telemetry Event Ingestion (Real Rule Engine + RAG)</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <p className="text-xs text-muted-foreground">
-              Paste a single telemetry event or JSON array. The detection engine evaluates it against all active rules, correlates with pulled threat intel IOCs, and synthesizes a clause-aware RAG summary.
-            </p>
-            <textarea
-              value={customEventJson}
-              onChange={(e) => setCustomEventJson(e.target.value)}
-              placeholder="Paste actual telemetry JSON from your log source."
-              aria-label="Telemetry event JSON"
-              className="w-full min-h-[160px] rounded-md border bg-background p-3 font-mono text-xs"
-            />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={ingestTelemetry}
-                disabled={ingesting || !customEventJson.trim()}
-                className="inline-flex h-9 items-center rounded-md bg-primary px-4 text-xs text-primary-foreground disabled:opacity-50"
-              >
-                {ingesting ? "Evaluating..." : "Evaluate Telemetry"}
-              </button>
-            </div>
-          </CardContent>
-        </Card>
-      )}
+      <DetectionsTable
+        rows={filtered}
+        ai={data?.ai}
+        loading={!data && !loadError}
+        emptyMessage={
+          rows.length > 0
+            ? "No detections match your filters."
+            : "No detections yet. Ingest telemetry or evaluate Elasticsearch results to get started."
+        }
+        busyId={busyId}
+        onAction={(id, action) => void patchDetection(id, { action })}
+        onSendEmail={(id) => void sendAlertEmail(id)}
+        onSaveNotes={(id, analystNotes) => void patchDetection(id, { analystNotes })}
+        onExplain={(id) => void explain(id)}
+      />
 
-      {/* Detections Table */}
-      <div className="overflow-auto rounded-lg border">
-        <table className="w-full text-sm">
-          <thead className="text-left bg-muted/40">
-            <tr className="border-b">
-              <th className="py-2 px-3">Attack / Rule</th>
-              <th className="py-2 px-3">Phase</th>
-              <th className="py-2 px-3">Device ID</th>
-              <th className="py-2 px-3">Confidence</th>
-              <th className="py-2 px-3">Summary (RAG-based)</th>
-              <th className="py-2 px-3">Status</th>
-              <th className="py-2 px-3">Email</th>
-              <th className="py-2 px-3">Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {loading && (
-              <tr>
-                <td className="py-6 px-3 text-muted-foreground" colSpan={8}>
-                  Loading persisted detections...
-                </td>
-              </tr>
-            )}
-            {!loading &&
-              filtered.map((r) => (
-                <Fragment key={r.id}>
-                  <tr className="border-b align-top">
-                    <td className="py-2.5 px-3">
-                      <div className="font-medium">{r.attackName}</div>
-                      <div className="flex items-center gap-2 text-[11px] font-mono text-muted-foreground">
-                        {r.id}
-                        {r.dataOrigin === "demo" || /^D-1000[1-3]$/.test(r.id) ? (
-                          <span className="rounded border border-amber-500/40 px-1.5 py-0.5 font-sans text-[9px] uppercase tracking-wide text-amber-300"></span>
-                        ) : null}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-3">{r.phase}</td>
-                    <td className="py-2.5 px-3 font-mono text-[12px]">{r.deviceId}</td>
-                    <td className="py-2.5 px-3">
-                      <ConfidenceBar value={r.confidence} />
-                    </td>
-                    <td className="py-2.5 px-3 max-w-md">
-                      <p>{r.summary}</p>
-                      <button
-                        type="button"
-                        onClick={() => setExpandedId(expandedId === r.id ? null : r.id)}
-            className="mt-1 text-[11px] text-primary transition-colors hover:text-foreground"
-                      >
-                        {expandedId === r.id
-                          ? "Hide RAG Evidence"
-                          : `Inspect RAG Citations (${r.ragCitations?.length || 0})`}
-                      </button>
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <StatusPill status={r.status} />
-                    </td>
-                    <td className="py-2.5 px-3">
-                      {r.emailSent ? (
-                        <span className="text-xs text-green-500 font-medium">Sent</span>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={busyId === r.id}
-                          onClick={() => sendAlertEmail(r.id)}
-                          className="rounded border px-2 py-0.5 text-[11px] hover:bg-accent"
-                        >
-                          Send Alert
-                        </button>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => updateDetectionStatus(r.id, "resolve")}
-                          className="inline-flex h-8 items-center rounded-md bg-primary px-2.5 text-xs text-primary-foreground disabled:opacity-50"
-                          disabled={r.status === "Resolved" || busyId === r.id}
-                        >
-                          Resolve
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => updateDetectionStatus(r.id, "flag_fp")}
-                          className="inline-flex h-8 items-center rounded-md border px-2.5 text-xs disabled:opacity-50"
-                          disabled={r.status === "False Positive" || busyId === r.id}
-                        >
-                          Flag FP
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                  {expandedId === r.id && (
-                    <tr className="border-b bg-muted/20">
-                      <td colSpan={8} className="p-4">
-                        <div className="text-xs space-y-2">
-                          <div className="flex flex-wrap gap-3 text-muted-foreground">
-                            <span>
-                              Mode: <strong className="text-foreground">{r.ragMode}</strong>
-                            </span>
-                            <span>
-                              Rule ID: <code className="text-foreground">{r.ruleId}</code>
-                            </span>
-                            {r.resolvedBy && (
-                              <span>
-                                Last triaged by: <strong className="text-foreground">{r.resolvedBy}</strong>
-                              </span>
-                            )}
-                          </div>
-                          {r.matchedClauses.length > 0 && (
-                            <div>
-                              <span className="font-medium">Matched Clauses:</span>
-                              <ul className="list-disc pl-5 mt-1 font-mono text-[11px]">
-                                {r.matchedClauses.map((c, idx) => (
-                                  <li key={idx}>{c}</li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                          {r.ragCitations && r.ragCitations.length > 0 && (
-                            <div>
-                              <span className="font-medium">Retrieved RAG Context Citations:</span>
-                              <ul className="mt-1 space-y-1">
-                                {r.ragCitations.map((cit, idx) => (
-                                  <li key={idx} className="rounded border bg-background/70 px-2.5 py-1.5">
-                                    <span className="font-semibold">[{cit.label}]</span>{" "}
-                                    <span className="text-muted-foreground">{cit.excerpt}</span>
-                                  </li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  )}
-                </Fragment>
-              ))}
-            {!loading && filtered.length === 0 && (
-              <tr>
-                <td className="py-6 px-3 text-muted-foreground" colSpan={8}>
-                  No detections match your filters.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+      {data && <ThreatPicture {...data.visualization} />}
 
-      {/* Email Outbox Log */}
+      <ElasticPanel onIngested={load} />
+
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-base">Alert Email Notification Outbox</CardTitle>
+          <CardTitle className="text-base">Alert email log</CardTitle>
         </CardHeader>
         <CardContent>
-          {emailOutbox.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No alert emails dispatched yet.</p>
+          {!data?.emailOutbox.length ? (
+            <p className="text-sm text-muted-foreground">No alert emails yet.</p>
           ) : (
-            <div className="space-y-2 max-h-60 overflow-auto">
-              {emailOutbox.slice(0, 8).map((mail) => (
-                <div key={mail.id} className="rounded-md border p-3 text-xs space-y-1">
+            <div className="max-h-60 space-y-2 overflow-auto">
+              {data.emailOutbox.map((mail) => (
+                <div key={mail.id} className="space-y-1 rounded-md border p-3 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-medium">{mail.subject}</span>
-                    {mail.id.startsWith("mail-seed-") ? (
-                      <span className="rounded border border-amber-500/40 px-1.5 py-0.5 text-[9px] uppercase tracking-wide text-amber-300"></span>
-                    ) : null}
-                    <span className="rounded bg-secondary px-2 py-0.5 text-[11px]">
-                      {mail.deliveryMode} · {mail.status}
-                    </span>
+                    <Tag className={mail.status === "sent" ? "text-emerald-400" : "text-amber-300"}>
+                      {mail.status === "sent" ? "Sent" : mail.status === "failed" ? "Failed" : "Not delivered (no SMTP)"}
+                    </Tag>
                   </div>
                   <div className="text-muted-foreground">
-                    To: {mail.to} · {new Date(mail.sentAt).toLocaleString()}
+                    To {mail.to} · {new Date(mail.sentAt).toLocaleString()}
+                    {mail.error && <span className="block text-red-300">{mail.error}</span>}
                   </div>
                 </div>
               ))}
             </div>
           )}
-        </CardContent>
-      </Card>
-
-      <ThreatPicture byAttack={visualization.byAttack} byPhase={visualization.byPhase} byDay={visualization.byDay} byConfidence={visualization.byConfidence} byStatus={visualization.byStatus} />
-
-      {/* Live Elasticsearch query runner */}
-      <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="text-base">Live search</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="grid md:grid-cols-3 gap-3">
-            <input
-              type="url"
-              value={elasticUrl}
-              onChange={(e) => setElasticUrl(e.target.value)}
-              placeholder="Elasticsearch URL (optional if ELASTICSEARCH_URL env set)"
-              className="h-9 rounded-md border bg-background px-3 text-xs"
-            />
-            <input
-              type="text"
-              value={elasticIndex}
-              onChange={(e) => setElasticIndex(e.target.value)}
-              placeholder="Index pattern (e.g. logs-*,winlogbeat-*)"
-              className="h-9 rounded-md border bg-background px-3 text-xs"
-            />
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={elasticQuery}
-                onChange={(e) => setElasticQuery(e.target.value)}
-                placeholder="KQL / Lucene query"
-                className="h-9 flex-1 rounded-md border bg-background px-3 text-xs font-mono"
-              />
-              <button
-                type="button"
-                onClick={runElasticQuery}
-                disabled={queryingElastic}
-                className="inline-flex h-9 items-center rounded-md border px-3 text-xs hover:bg-accent disabled:opacity-50"
-              >
-                {queryingElastic ? "Running..." : "Query ES"}
-              </button>
-            </div>
-          </div>
-          {elasticResult && (
-            <pre className="max-h-48 overflow-auto rounded-md border bg-muted/30 p-3 text-xs font-mono">
-              {elasticResult}
-            </pre>
-          )}
-
         </CardContent>
       </Card>
     </div>

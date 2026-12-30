@@ -18,3 +18,9 @@ export function verifyPassword(password: string, storedHash: string): boolean {
     return false
   }
 }
+
+export function passwordProblem(password: string): string | null {
+  if (password.length < 8) return "Password must be at least 8 characters long."
+  if (password.length > 200) return "Password must be at most 200 characters long."
+  return null
+}

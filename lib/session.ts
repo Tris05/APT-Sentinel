@@ -1,10 +1,16 @@
 import type { SessionPayload } from "./types"
 
 export const SESSION_COOKIE_NAME = "apt_sentinel_session"
-const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7 // 7 days
+export const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7 // 7 days
 
 function getSecret(): string {
-  return process.env.AUTH_SECRET || "apt-sentinel-dev-secret-change-in-production-2026"
+  const secret = process.env.AUTH_SECRET
+  if (secret && secret.length >= 32) return secret
+  // The development fallback is public, so using it in production would let anyone forge a session.
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("AUTH_SECRET must be set to a random value of at least 32 characters.")
+  }
+  return secret || "apt-sentinel-dev-secret-change-in-production-2026"
 }
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -37,12 +43,10 @@ async function importHmacKey(): Promise<CryptoKey> {
 }
 
 export async function signSessionToken(
-  user: Omit<SessionPayload, "exp">,
+  user: Omit<SessionPayload, "iat" | "exp">,
 ): Promise<string> {
-  const payload: SessionPayload = {
-    ...user,
-    exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
-  }
+  const now = Date.now()
+  const payload: SessionPayload = { ...user, iat: now, exp: Math.floor(now / 1000) + SESSION_TTL_SECONDS }
   const encoder = new TextEncoder()
   const payloadB64 = toBase64Url(encoder.encode(JSON.stringify(payload)))
   const key = await importHmacKey()

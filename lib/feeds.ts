@@ -1,281 +1,310 @@
-import yaml from "js-yaml"
-import { compileSigmaToElk, type SigmaDocument } from "./sigma-converter"
-import type { IntelIndicator, StoredRule } from "./types"
+import { aptFromText, type AptId } from "./data"
+import { attributionFromTags, compileSigmaToElk, parseSigmaDocument } from "./sigma-converter"
+import { FEEDS, isFeedOn, type FeedChoices } from "./feed-catalog"
+import { OPEN_FEEDS, type FeedPull } from "./open-feeds"
+import type { Blocklist } from "./blocklists"
+import type { IntelIndicator, IntelSource, StoredRule } from "./types"
 
-interface GitHubContentItem {
-  name: string
+const USER_AGENT = "APT-Sentinel/1.0"
+
+interface GitTreeItem {
   path: string
-  download_url: string | null
-  type: "file" | "dir"
+  type: "blob" | "tree"
   sha: string
+}
+
+export interface GithubSyncOptions {
+  repo: string
+  directory: string
+  /** Maximum number of new or changed files to download. */
+  limit: number
+  /** Blob SHAs already handled, keyed by `owner/repo/path`. */
+  known: Map<string, string>
 }
 
 export interface GithubSyncResult {
   repo: string
-  branch: string
   directory: string
+  totalFiles: number
   fetchedCount: number
-  addedRules: StoredRule[]
-  updatedRules: StoredRule[]
+  /** New or changed files left for the next run. */
+  remaining: number
+  rules: StoredRule[]
+  /** Files that cannot be compiled, so they are not retried until they change. */
+  skipped: Array<{ sourceRef: string; sha: string; reason: string }>
+  /** Temporary failures, which will be retried. */
   errors: string[]
 }
 
-export async function fetchAndCompileGithubSigmaRules(options?: {
-  repo?: string
-  directory?: string
-  limit?: number
-}): Promise<GithubSyncResult> {
-  const repo = options?.repo || process.env.GITHUB_SIGMA_REPO || "SigmaHQ/sigma"
-  const directory =
-    options?.directory ||
-    process.env.GITHUB_SIGMA_DIR ||
-    "rules/windows/process_creation"
-  const limit = Math.min(options?.limit ?? 8, 20)
+export class FeedInputError extends Error {}
 
-  const headers: Record<string, string> = {
-    Accept: "application/vnd.github.v3+json",
-    "User-Agent": "APT-Sentinel/1.0",
+function githubHeaders(accept: string): Record<string, string> {
+  return {
+    Accept: accept,
+    "User-Agent": USER_AGENT,
+    ...(process.env.GITHUB_TOKEN ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {}),
   }
-  if (process.env.GITHUB_TOKEN) {
-    headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`
+}
+
+export function validateGithubSource(repo: string, directory: string): { repo: string; directory: string } {
+  const cleanRepo = repo.trim().replace(/^https:\/\/github\.com\//i, "").replace(/(\.git)?\/*$/, "")
+  const cleanDirectory = directory.trim().replace(/^\/+|\/+$/g, "")
+  if (!/^[\w.-]+\/[\w.-]+$/.test(cleanRepo) || /(^|\/)\.{1,2}($|\/)/.test(cleanRepo)) {
+    throw new FeedInputError('Repository must look like "owner/name".')
   }
+  if (!/^[\w./ -]*$/.test(cleanDirectory) || cleanDirectory.split("/").includes("..")) {
+    throw new FeedInputError("Rules directory is not a valid path.")
+  }
+  return { repo: cleanRepo, directory: cleanDirectory }
+}
 
-  const listUrl = `https://api.github.com/repos/${repo}/contents/${directory}`
-  const addedRules: StoredRule[] = []
-  const errors: string[] = []
+const encodePath = (path: string) => path.split("/").map(encodeURIComponent).join("/")
 
-  const res = await fetch(listUrl, {
-    headers,
-    signal: AbortSignal.timeout(12000),
+export async function fetchAndCompileGithubSigmaRules(options: GithubSyncOptions): Promise<GithubSyncResult> {
+  const { repo, directory } = validateGithubSource(options.repo, options.directory)
+  const limit = Math.max(1, Math.min(Math.floor(options.limit) || 1, 100))
+
+  // The trees API lists a whole directory. The contents API stops at 1,000
+  // files, which cuts off SigmaHQ's process_creation folder.
+  const tree = `HEAD${directory ? `:${encodePath(directory)}` : ""}`
+  const res = await fetch(`https://api.github.com/repos/${repo}/git/trees/${tree}?recursive=1`, {
+    headers: githubHeaders("application/vnd.github+json"),
+    signal: AbortSignal.timeout(20000),
   })
-
   if (!res.ok) {
-    const text = await res.text().catch(() => "")
-    throw new Error(`GitHub API error (${res.status}): ${text.slice(0, 200) || res.statusText}`)
+    const body = (await res.json().catch(() => ({}))) as { message?: string }
+    if (res.status === 404) throw new Error(`GitHub could not find "${directory || "/"}" in ${repo}.`)
+    if (res.status === 403 || res.status === 429) {
+      throw new Error("GitHub's rate limit was reached. Set GITHUB_TOKEN to raise it, or try again later.")
+    }
+    throw new Error(`GitHub API error (${res.status}): ${body.message || res.statusText}`)
   }
 
-  const items = (await res.json()) as GitHubContentItem[]
-  const ymlFiles = items
-    .filter((i) => i.type === "file" && (i.name.endsWith(".yml") || i.name.endsWith(".yaml")) && i.download_url)
-    .slice(0, limit)
+  const { tree: items = [] } = (await res.json()) as { tree?: GitTreeItem[] }
+  const files = items
+    .filter((item) => item.type === "blob" && /\.ya?ml$/i.test(item.path))
+    .map((item) => {
+      const path = directory ? `${directory}/${item.path}` : item.path
+      return { path, sha: item.sha, sourceRef: `${repo}/${path}` }
+    })
+  const pending = files.filter((file) => options.known.get(file.sourceRef) !== file.sha)
+  const batch = pending.slice(0, limit)
 
   const now = new Date().toISOString()
+  const rules: StoredRule[] = []
+  const skipped: GithubSyncResult["skipped"] = []
+  const errors: string[] = []
 
   await Promise.all(
-    ymlFiles.map(async (file) => {
+    batch.map(async (file) => {
+      let sigmaYaml: string
       try {
-        const rawRes = await fetch(file.download_url!, {
-          headers: { "User-Agent": "APT-Sentinel/1.0" },
-          signal: AbortSignal.timeout(10000),
+        const raw = await fetch(`https://raw.githubusercontent.com/${repo}/HEAD/${encodePath(file.path)}`, {
+          headers: githubHeaders("text/plain"),
+          signal: AbortSignal.timeout(15000),
         })
-        if (!rawRes.ok) {
-          errors.push(`Failed to download ${file.name} (${rawRes.status})`)
-          return
-        }
-        const sigmaYaml = await rawRes.text()
-        const doc = yaml.load(sigmaYaml) as SigmaDocument
-        const compiled = compileSigmaToElk(sigmaYaml)
-        if (!compiled.success || !compiled.output) {
-          errors.push(`Skipped ${file.name}: ${compiled.errors.join("; ") || "compilation failed"}`)
-          return
-        }
-
-        const phaseTag = (doc.tags || []).find((t) =>
-          /^attack\.(reconnaissance|initial_access|execution|persistence|privilege_escalation|lateral_movement|discovery|exfiltration|impact)$/i.test(
-            t,
-          ),
-        )
-        const mappedPhase = phaseTag
-          ? phaseTag
-              .replace(/^attack\./i, "")
-              .replace(/_/g, "-")
-              .replace(/^impact$/, "impact-cleanup")
-          : undefined
-
-        addedRules.push({
-          id: `sigma-${doc.id || file.sha.slice(0, 12)}`,
-          title: doc.title || file.name.replace(/\.ya?ml$/, ""),
-          description: doc.description,
-          phaseId: mappedPhase as StoredRule["phaseId"],
-          format: "sigma",
-          elkQuery: compiled.output,
-          sigmaYaml,
-          source: "github-sigma",
-          sourceRef: `${repo}/${file.path}`,
-          status: "active",
-          level: compiled.level || "medium",
-          mitreTechniques: compiled.mitreTechniques,
-          confidenceModifier: 0,
-          author: doc.author || "SigmaHQ",
-          createdAt: now,
-          updatedAt: now,
-        })
+        if (!raw.ok) throw new Error(`HTTP ${raw.status}`)
+        sigmaYaml = await raw.text()
       } catch (err) {
-        errors.push(`Error processing ${file.name}: ${err instanceof Error ? err.message : String(err)}`)
+        errors.push(`Failed to download ${file.path}: ${err instanceof Error ? err.message : String(err)}`)
+        return
       }
+
+      const compiled = compileSigmaToElk(sigmaYaml)
+      if (!compiled.success) {
+        skipped.push({ sourceRef: file.sourceRef, sha: file.sha, reason: compiled.errors.join(" ") })
+        return
+      }
+      const doc = parseSigmaDocument(sigmaYaml)
+      if (doc.status === "deprecated" || doc.status === "unsupported") {
+        skipped.push({ sourceRef: file.sourceRef, sha: file.sha, reason: `Rule is marked ${doc.status} upstream.` })
+        return
+      }
+      rules.push({
+        id: `sigma-${doc.id || file.sha.slice(0, 12)}`,
+        title: doc.title || file.path.split("/").pop()!.replace(/\.ya?ml$/i, ""),
+        description: doc.description,
+        ...attributionFromTags(doc.tags),
+        format: "sigma",
+        elkQuery: compiled.output,
+        sigmaYaml,
+        source: "github-sigma",
+        sourceRef: file.sourceRef,
+        sourceSha: file.sha,
+        status: "active",
+        level: compiled.level || "medium",
+        mitreTechniques: compiled.mitreTechniques,
+        confidenceModifier: 0,
+        author: doc.author || repo,
+        createdAt: now,
+        updatedAt: now,
+      })
     }),
   )
 
   return {
     repo,
-    branch: "master",
     directory,
-    fetchedCount: ymlFiles.length,
-    addedRules,
-    updatedRules: [],
+    totalFiles: files.length,
+    fetchedCount: batch.length,
+    remaining: pending.length - batch.length,
+    rules,
+    skipped,
     errors,
   }
 }
 
 export interface IntelPullResult {
   indicators: IntelIndicator[]
-  sourcesSucceeded: string[]
+  blocklists: Blocklist[]
+  sourcesSucceeded: IntelSource[]
+  /** Feeds that answered but have nothing new, so what is stored stays. */
+  unchanged: IntelSource[]
+  versions: Partial<Record<IntelSource, string>>
   errors: string[]
 }
 
-export async function pullLiveThreatIntel(): Promise<IntelPullResult> {
-  const indicators: IntelIndicator[] = []
-  const sourcesSucceeded: string[] = []
-  const errors: string[] = []
-  const fetchedAt = new Date().toISOString()
+const KEV_LIMIT = 100
+const OTX_INDICATORS_PER_PULSE = 50
 
-  // 1. Official CISA Known Exploited Vulnerabilities (KEV) Catalog
-  try {
-    const cisaRes = await fetch(
-      "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
-      {
-        headers: { "User-Agent": "APT-Sentinel/1.0" },
-        signal: AbortSignal.timeout(12000),
-      },
-    )
-    if (!cisaRes.ok) {
-      errors.push(`CISA KEV HTTP ${cisaRes.status}`)
-    } else {
-      const data = (await cisaRes.json()) as {
-        vulnerabilities?: Array<{
-          cveID: string
-          vendorProject: string
-          product: string
-          vulnerabilityName: string
-          shortDescription: string
-          dateAdded: string
-          knownRansomwareCampaignUse?: string
-        }>
-      }
-      const recent = (data.vulnerabilities || [])
-        .sort((a, b) => (b.dateAdded || "").localeCompare(a.dateAdded || ""))
-        .slice(0, 8)
-      for (const v of recent) {
-        indicators.push({
-          id: `cisa-${v.cveID}`,
-          source: "CISA-KEV",
-          type: "cve",
-          value: v.cveID,
-          title: `${v.vendorProject} ${v.product}: ${v.vulnerabilityName}`,
-          description: v.shortDescription,
-          severity: v.knownRansomwareCampaignUse === "Known" ? "critical" : "high",
-          relatedApts: [],
-          publishedAt: v.dateAdded,
-          fetchedAt,
-        })
-      }
-      sourcesSucceeded.push("CISA-KEV")
-    }
-  } catch (err) {
-    errors.push(`CISA KEV error: ${err instanceof Error ? err.message : String(err)}`)
-  }
+async function fetchJson<T>(url: string, headers: Record<string, string> = {}): Promise<T> {
+  const res = await fetch(url, {
+    headers: { "User-Agent": USER_AGENT, ...headers },
+    signal: AbortSignal.timeout(15000),
+  })
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  return (await res.json()) as T
+}
 
-  // 2. Abuse.ch Feodo Tracker Botnet C2 IP Blocklist
-  try {
-    const feodoRes = await fetch(
-      "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.json",
-      {
-        headers: { "User-Agent": "APT-Sentinel/1.0" },
-        signal: AbortSignal.timeout(12000),
-      },
-    )
-    if (!feodoRes.ok) {
-      errors.push(`FeodoTracker HTTP ${feodoRes.status}`)
-    } else {
-      const list = (await feodoRes.json()) as Array<{
-        ip_address: string
-        port?: number
-        status?: string
-        malware?: string
-        first_seen?: string
-        country?: string
-      }>
-      for (const entry of (Array.isArray(list) ? list : []).slice(0, 8)) {
-        indicators.push({
-          id: `feodo-${entry.ip_address}`,
-          source: "FeodoTracker",
-          type: "ip",
-          value: entry.ip_address,
-          title: `${entry.malware || "Botnet"} C2 (${entry.ip_address}:${entry.port || "*"})`,
-          description: `Active C2 IP reported by Abuse.ch Feodo Tracker (status: ${entry.status || "online"}, country: ${entry.country || "N/A"})`,
-          severity: "high",
-          relatedApts: [],
-          publishedAt: entry.first_seen,
-          fetchedAt,
-        })
-      }
-      sourcesSucceeded.push("FeodoTracker")
-    }
-  } catch (err) {
-    errors.push(`FeodoTracker error: ${err instanceof Error ? err.message : String(err)}`)
-  }
+async function pullCisaKev(fetchedAt: string): Promise<IntelIndicator[]> {
+  const data = await fetchJson<{
+    vulnerabilities?: Array<{
+      cveID: string
+      vendorProject: string
+      product: string
+      vulnerabilityName: string
+      shortDescription: string
+      dateAdded: string
+      knownRansomwareCampaignUse?: string
+    }>
+  }>("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json")
+  return (data.vulnerabilities || [])
+    .sort((a, b) => (b.dateAdded || "").localeCompare(a.dateAdded || ""))
+    .slice(0, KEV_LIMIT)
+    .map((v) => ({
+      id: `cisa-${v.cveID}`,
+      source: "CISA-KEV",
+      type: "cve",
+      value: v.cveID,
+      title: `${v.vendorProject} ${v.product}: ${v.vulnerabilityName}`,
+      description: v.shortDescription,
+      severity: v.knownRansomwareCampaignUse === "Known" ? "critical" : "high",
+      relatedApts: aptFromText(v.shortDescription),
+      publishedAt: v.dateAdded,
+      fetchedAt,
+    }))
+}
 
-  // 3. Optional AlienVault OTX Pulses if OTX_API_KEY is configured
-  if (process.env.OTX_API_KEY) {
-    try {
-      const otxRes = await fetch(
-        "https://otx.alienvault.com/api/v1/pulses/subscribed?limit=5",
+async function pullFeodoTracker(fetchedAt: string): Promise<IntelIndicator[]> {
+  const list = await fetchJson<
+    Array<{ ip_address: string; port?: number; status?: string; malware?: string; first_seen?: string; country?: string }>
+  >("https://feodotracker.abuse.ch/downloads/ipblocklist.json")
+  return (Array.isArray(list) ? list : []).map((entry) => ({
+    id: `feodo-${entry.ip_address}`,
+    source: "FeodoTracker",
+    type: "ip",
+    value: entry.ip_address,
+    title: `${entry.malware || "Botnet"} C2 (${entry.ip_address}:${entry.port || "*"})`,
+    description: `C2 IP reported by Abuse.ch Feodo Tracker (status: ${entry.status || "unknown"}, country: ${entry.country || "N/A"})`,
+    severity: entry.status === "online" ? "high" : "medium",
+    relatedApts: [],
+    publishedAt: entry.first_seen,
+    fetchedAt,
+  }))
+}
+
+function otxIndicatorType(type: string): IntelIndicator["type"] | null {
+  if (/^ipv[46]$/i.test(type)) return "ip"
+  if (/^(domain|hostname)$/i.test(type)) return "domain"
+  if (/^ur[il]$/i.test(type)) return "url"
+  if (/^filehash-/i.test(type)) return "hash"
+  if (/^cve$/i.test(type)) return "cve"
+  return null
+}
+
+async function pullOtx(apiKey: string, fetchedAt: string): Promise<IntelIndicator[]> {
+  const data = await fetchJson<{
+    results?: Array<{
+      id: string
+      name: string
+      description?: string
+      adversary?: string
+      created?: string
+      indicators?: Array<{ type: string; indicator: string }>
+    }>
+  }>("https://otx.alienvault.com/api/v1/pulses/subscribed?limit=10", { "X-OTX-API-KEY": apiKey })
+
+  return (data.results || []).flatMap((pulse) => {
+    const relatedApts: AptId[] = aptFromText(`${pulse.adversary || ""} ${pulse.name}`)
+    return (pulse.indicators || []).slice(0, OTX_INDICATORS_PER_PULSE).flatMap((ioc): IntelIndicator[] => {
+      const type = otxIndicatorType(ioc.type)
+      if (!type) return []
+      return [
         {
-          headers: {
-            "X-OTX-API-KEY": process.env.OTX_API_KEY,
-            "User-Agent": "APT-Sentinel/1.0",
-          },
-          signal: AbortSignal.timeout(10000),
+          id: `otx-${pulse.id}-${ioc.indicator}`,
+          source: "OTX",
+          type,
+          value: ioc.indicator,
+          title: pulse.name,
+          description: pulse.description || "Subscribed AlienVault OTX pulse indicator",
+          severity: "high",
+          relatedApts,
+          publishedAt: pulse.created,
+          fetchedAt,
         },
-      )
-      if (!otxRes.ok) {
-        errors.push(`OTX HTTP ${otxRes.status}`)
-      } else {
-        const otxJson = (await otxRes.json()) as {
-          results?: Array<{
-            id: string
-            name: string
-            description: string
-            created: string
-            indicators?: Array<{ type: string; indicator: string }>
-          }>
-        }
-        for (const pulse of otxJson.results || []) {
-          const firstIoc = pulse.indicators?.[0]
-          if (!firstIoc) continue
-          indicators.push({
-            id: `otx-${pulse.id}-${firstIoc.indicator}`,
-            source: "OTX",
-            type: firstIoc.type.toLowerCase().includes("domain")
-              ? "domain"
-              : firstIoc.type.toLowerCase().includes("ip")
-                ? "ip"
-                : "hash",
-            value: firstIoc.indicator,
-            title: pulse.name,
-            description: pulse.description || "Subscribed AlienVault OTX pulse indicator",
-            severity: "high",
-            relatedApts: [],
-            publishedAt: pulse.created,
-            fetchedAt,
-          })
-        }
-        sourcesSucceeded.push("OTX")
-      }
-    } catch (err) {
-      errors.push(`OTX error: ${err instanceof Error ? err.message : String(err)}`)
-    }
-  }
+      ]
+    })
+  })
+}
 
-  return { indicators, sourcesSucceeded, errors }
+function pullFeed(source: IntelSource, fetchedAt: string, version?: string): Promise<FeedPull> {
+  if (source === "CISA-KEV") return pullCisaKev(fetchedAt).then((indicators) => ({ indicators }))
+  if (source === "FeodoTracker") return pullFeodoTracker(fetchedAt).then((indicators) => ({ indicators }))
+  if (source === "OTX") {
+    return pullOtx(process.env.OTX_API_KEY || "", fetchedAt).then((indicators) => ({ indicators }))
+  }
+  return OPEN_FEEDS[source]!(fetchedAt, version)
+}
+
+export async function pullLiveThreatIntel(
+  choices?: FeedChoices,
+  versions: Partial<Record<IntelSource, string>> = {},
+): Promise<IntelPullResult> {
+  const fetchedAt = new Date().toISOString()
+  const wanted = FEEDS.filter((feed) => isFeedOn(choices, feed) && (!feed.requires || process.env[feed.requires]))
+  const settled = await Promise.allSettled(wanted.map((feed) => pullFeed(feed.id, fetchedAt, versions[feed.id])))
+
+  const result: IntelPullResult = {
+    indicators: [],
+    blocklists: [],
+    sourcesSucceeded: [],
+    unchanged: [],
+    versions: {},
+    errors: [],
+  }
+  settled.forEach((outcome, i) => {
+    const { id, label } = wanted[i]
+    if (outcome.status === "rejected") {
+      const { reason } = outcome
+      result.errors.push(`${label}: ${reason instanceof Error ? reason.message : String(reason)}`)
+      return
+    }
+    const pull = outcome.value
+    result.sourcesSucceeded.push(id)
+    if (pull.unchanged) result.unchanged.push(id)
+    if (pull.version) result.versions[id] = pull.version
+    if (pull.indicators) result.indicators.push(...pull.indicators)
+    if (pull.blocklist) result.blocklists.push(pull.blocklist)
+  })
+  return result
 }

@@ -1,95 +1,90 @@
 import { NextResponse } from "next/server"
-import { requireApiSession } from "@/lib/auth-server"
+import { jsonError, readJsonObject, requireApiUser } from "@/lib/auth-server"
+import { ElasticConfigError, resolveElasticTarget, type ElasticTarget } from "@/lib/elastic"
 import { appendSyncLog, updateStore } from "@/lib/store"
 
+const MAX_HITS = 100
+
+interface SearchResponse {
+  hits?: {
+    total?: { value?: number } | number
+    hits?: Array<{ _id: string; _index: string; _source: Record<string, unknown> }>
+  }
+  error?: { reason?: string; root_cause?: Array<{ reason?: string }> } | string
+}
+
 export async function POST(request: Request) {
-  const auth = await requireApiSession()
+  const auth = await requireApiUser()
   if (auth.errorResponse) return auth.errorResponse
 
+  const body = await readJsonObject<{
+    query: string
+    index: string
+    elasticUrl: string
+    apiKey: string
+    size: number
+  }>(request)
+  const query = String(body?.query || "").trim() || "*"
+  const index =
+    String(body?.index || "").trim() || process.env.ELASTICSEARCH_INDEX || "logs-*,winlogbeat-*,filebeat-*"
+  const size = Math.max(1, Math.min(MAX_HITS, Math.floor(Number(body?.size)) || 25))
+
+  let target: ElasticTarget
   try {
-    const body = (await request.json()) as {
-      query?: string
-      index?: string
-      elasticUrl?: string
-      apiKey?: string
-    }
-
-    const elasticUrl = (body.elasticUrl || process.env.ELASTICSEARCH_URL || "").replace(/\/+$/, "")
-    const apiKey = body.apiKey || process.env.ELASTICSEARCH_API_KEY
-    const index = (body.index || process.env.ELASTICSEARCH_INDEX || "logs-*,winlogbeat-*,filebeat-*").trim()
-    const query = (body.query || "*").trim()
-
-    if (!elasticUrl) {
-      return NextResponse.json(
-        {
-          configured: false,
-          error:
-            "ELASTICSEARCH_URL is not configured. Provide an Elasticsearch endpoint URL in the Elastic Query panel or set ELASTICSEARCH_URL / ELASTICSEARCH_API_KEY in .env.local.",
-        },
-        { status: 400 },
-      )
-    }
-
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-    }
-    if (apiKey) {
-      headers.Authorization = `ApiKey ${apiKey}`
-    } else if (process.env.ELASTICSEARCH_USERNAME && process.env.ELASTICSEARCH_PASSWORD) {
-      const creds = Buffer.from(
-        `${process.env.ELASTICSEARCH_USERNAME}:${process.env.ELASTICSEARCH_PASSWORD}`,
-      ).toString("base64")
-      headers.Authorization = `Basic ${creds}`
-    }
-
-    const esRes = await fetch(`${elasticUrl}/${encodeURIComponent(index)}/_search`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        size: 10,
-        sort: [{ "@timestamp": { order: "desc", unmapped_type: "date" } }],
-        query: {
-          query_string: {
-            query,
-          },
-        },
-      }),
-      signal: AbortSignal.timeout(10000),
+    target = resolveElasticTarget({
+      customUrl: typeof body?.elasticUrl === "string" ? body.elasticUrl : undefined,
+      customApiKey: typeof body?.apiKey === "string" ? body.apiKey.trim() : undefined,
+      allowCustom: auth.user.role === "admin" || process.env.NODE_ENV !== "production",
     })
-
-    const esJson = (await esRes.json().catch(() => ({}))) as {
-      hits?: { total?: { value?: number }; hits?: Array<{ _id: string; _index: string; _source: Record<string, unknown> }> }
-      error?: unknown
-    }
-
-    if (!esRes.ok) {
-      return NextResponse.json(
-        { error: `Elasticsearch returned HTTP ${esRes.status}`, details: esJson.error || esJson },
-        { status: 502 },
-      )
-    }
-
-    const total = esJson.hits?.total?.value ?? 0
-    const hits = (esJson.hits?.hits || []).map((h) => ({
-      id: h._id,
-      index: h._index,
-      source: h._source,
-    }))
-
-    await updateStore((store) => {
-      appendSyncLog(store, {
-        category: "elastic",
-        message: `Executed live Elasticsearch query on "${index}" -> ${total} total hit(s).`,
-        status: "info",
-        actor: auth.session.email,
-      })
-    })
-
-    return NextResponse.json({ configured: true, total, hits })
   } catch (err) {
-    return NextResponse.json(
-      { error: `Elasticsearch query failed: ${err instanceof Error ? err.message : String(err)}` },
-      { status: 502 },
+    if (err instanceof ElasticConfigError) return jsonError(err.message, 400)
+    throw err
+  }
+
+  let res: Response
+  let json: SearchResponse | null
+  try {
+    res = await fetch(
+      `${target.url}/${encodeURIComponent(index)}/_search?ignore_unavailable=true&allow_no_indices=true`,
+      {
+        method: "POST",
+        headers: target.headers,
+        body: JSON.stringify({
+          size,
+          track_total_hits: true,
+          sort: [{ "@timestamp": { order: "desc", unmapped_type: "date" } }],
+          query: { query_string: { query } },
+        }),
+        redirect: "error",
+        signal: AbortSignal.timeout(10000),
+      },
+    )
+    json = (await res.json().catch(() => null)) as SearchResponse | null
+  } catch (err) {
+    const timedOut = err instanceof Error && err.name === "TimeoutError"
+    return jsonError(
+      timedOut ? "Elasticsearch did not answer within 10 seconds." : "Could not connect to the Elasticsearch endpoint.",
+      502,
     )
   }
+
+  if (!res.ok) {
+    const reason =
+      typeof json?.error === "string" ? json.error : json?.error?.root_cause?.[0]?.reason || json?.error?.reason
+    return jsonError(`Elasticsearch returned HTTP ${res.status}${reason ? `: ${reason}` : ""}`, 502)
+  }
+  if (!json?.hits) return jsonError("The endpoint answered, but not with an Elasticsearch search result.", 502)
+
+  const total = typeof json.hits.total === "number" ? json.hits.total : (json.hits.total?.value ?? 0)
+  const hits = (json.hits.hits || []).map((h) => ({ id: h._id, index: h._index, source: h._source }))
+
+  await updateStore((store) => {
+    appendSyncLog(store, {
+      category: "elastic",
+      message: `Searched Elasticsearch index "${index}": ${total} hit(s).`,
+      status: "info",
+      actor: auth.user.email,
+    })
+  })
+  return NextResponse.json({ total, hits })
 }

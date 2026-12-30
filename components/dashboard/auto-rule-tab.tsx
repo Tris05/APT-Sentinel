@@ -2,155 +2,93 @@
 
 import { useCallback, useEffect, useState } from "react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
-import type { FeedbackEntry, IntelIndicator, StoredRule, SyncLogEntry } from "@/lib/types"
+import { RuleInventory } from "@/components/dashboard/rule-inventory"
+import { FeedsCard, type FeedState } from "@/components/dashboard/feeds-card"
+import { SyncCard } from "@/components/dashboard/sync-card"
+import { Notice, type NoticeState } from "@/components/dashboard/ui"
+import { api, type ClientUser } from "@/lib/client-api"
+import { aptIdToName, phases } from "@/lib/data"
+import type { AutoSyncSettings, FeedbackEntry, IntelIndicator, StoredRule, SyncLogEntry } from "@/lib/types"
 
-export function AutoRuleUpdateTab() {
-  const [rules, setRules] = useState<StoredRule[]>([])
-  const [syncLog, setSyncLog] = useState<SyncLogEntry[]>([])
-  const [intel, setIntel] = useState<IntelIndicator[]>([])
-  const [feedbackList, setFeedbackList] = useState<FeedbackEntry[]>([])
+interface RulesState {
+  rules: StoredRule[]
+  syncLogs: SyncLogEntry[]
+  intelIndicators: IntelIndicator[]
+  feeds: FeedState[]
+  feedback: FeedbackEntry[]
+  lastGithubSyncAt?: string
+  lastIntelPullAt?: string
+  autoSync: AutoSyncSettings
+}
 
-  // GitHub sync state
-  const [githubRepo, setGithubRepo] = useState("SigmaHQ/sigma")
-  const [githubDir, setGithubDir] = useState("rules/windows/process_creation")
-  const [syncingGithub, setSyncingGithub] = useState(false)
-  const [syncBanner, setSyncBanner] = useState<string | null>(null)
+export function AutoRuleUpdateTab({ user }: { user: ClientUser | null }) {
+  const [state, setState] = useState<RulesState | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const rules = state?.rules ?? []
+  const syncLog = state?.syncLogs ?? []
+  const feedbackList = state?.feedback ?? []
 
-  // Intel pull state
-  const [pullingIntel, setPullingIntel] = useState(false)
-  const [intelBanner, setIntelBanner] = useState<string | null>(null)
 
   // Manual rule state
   const [ruleTitle, setRuleTitle] = useState("")
   const [selectedApt, setSelectedApt] = useState("")
   const [selectedPhase, setSelectedPhase] = useState("")
+  const [selectedLevel, setSelectedLevel] = useState("")
   const [ruleInputType, setRuleInputType] = useState<"elk" | "sigma">("elk")
   const [manualRule, setManualRule] = useState("")
   const [manualSigmaRule, setManualSigmaRule] = useState("")
-  const [ruleMessage, setRuleMessage] = useState<{ type: "ok" | "err"; text: string } | null>(null)
+  const [ruleNotice, setRuleNotice] = useState<NoticeState | null>(null)
   const [submittingRule, setSubmittingRule] = useState(false)
 
   // Bidirectional Sigma <-> ELK converter
-  const [showConverter, setShowConverter] = useState(true)
   const [sigmaRule, setSigmaRule] = useState("")
   const [elkQuery, setElkQuery] = useState("")
-  const [converterError, setConverterError] = useState<string | null>(null)
+  const [converterNotice, setConverterNotice] = useState<NoticeState | null>(null)
   const [converting, setConverting] = useState(false)
 
   // Feedback state
   const [feedback, setFeedback] = useState("")
   const [verdict, setVerdict] = useState<"approve" | "tune" | "discard">("approve")
   const [feedbackTargetRuleId, setFeedbackTargetRuleId] = useState("")
-  const [feedbackSubmitted, setFeedbackSubmitted] = useState(false)
+  const [feedbackNotice, setFeedbackNotice] = useState<NoticeState | null>(null)
   const [submittingFeedback, setSubmittingFeedback] = useState(false)
 
   const loadState = useCallback(async () => {
-    const res = await fetch("/api/rules", { cache: "no-store" })
-    if (!res.ok) return
-    const data = (await res.json()) as {
-      rules: StoredRule[]
-      syncLogs: SyncLogEntry[]
-      intelIndicators: IntelIndicator[]
-      feedback: FeedbackEntry[]
-    }
-    setRules(data.rules || [])
-    setSyncLog(data.syncLogs || [])
-    setIntel(data.intelIndicators || [])
-    setFeedbackList(data.feedback || [])
+    const { data, error } = await api<RulesState>("/api/rules")
+    if (data) setState(data)
+    setLoadError(error ?? null)
   }, [])
 
   useEffect(() => {
-    loadState()
+    void loadState()
   }, [loadState])
 
-  async function syncFromGithub() {
-    setSyncingGithub(true)
-    setSyncBanner(null)
-    try {
-      const res = await fetch("/api/sync/github", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ repo: githubRepo, directory: githubDir, limit: 6 }),
-      })
-      const data = (await res.json()) as {
-        error?: string
-        fetchedCount?: number
-        addedCount?: number
-        updatedCount?: number
-      }
-      if (!res.ok) {
-        setSyncBanner(`GitHub sync failed: ${data.error || "Unknown error"}`)
-      } else {
-        setSyncBanner(
-          `Synced ${data.fetchedCount} Sigma file(s) from ${githubRepo}: ${data.addedCount} added, ${data.updatedCount} updated.`,
-        )
-      }
-      await loadState()
-    } finally {
-      setSyncingGithub(false)
-    }
-  }
-
-  async function pullIntel() {
-    setPullingIntel(true)
-    setIntelBanner(null)
-    try {
-      const res = await fetch("/api/intel/pull", { method: "POST" })
-      const data = (await res.json()) as {
-        error?: string
-        sourcesSucceeded?: string[]
-        totalRetrieved?: number
-        addedCount?: number
-      }
-      if (!res.ok) {
-        setIntelBanner(`Intel pull failed: ${data.error || "Unknown error"}`)
-      } else {
-        setIntelBanner(
-          `Pulled ${data.totalRetrieved} live IOC(s) from ${data.sourcesSucceeded?.join(", ")} (${data.addedCount} new).`,
-        )
-      }
-      await loadState()
-    } finally {
-      setPullingIntel(false)
-    }
-  }
-
-  async function runConversion(direction: "sigma-to-elk" | "elk-to-sigma", inputText: string) {
+  async function runConversion(
+    direction: "sigma-to-elk" | "elk-to-sigma",
+    inputText: string,
+    notify: (notice: NoticeState | null) => void,
+  ) {
     setConverting(true)
-    setConverterError(null)
-    try {
-      const res = await fetch("/api/rules/convert", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          direction,
-          input: inputText,
-          title: ruleTitle || undefined,
-          aptId: selectedApt || undefined,
-          phaseId: selectedPhase || undefined,
-        }),
-      })
-      const data = (await res.json()) as {
-        error?: string
-        output?: string
-        warnings?: string[]
-      }
-      if (!res.ok) {
-        setConverterError(data.error || "Conversion failed")
-        return null
-      }
-      if (data.warnings && data.warnings.length > 0) {
-        setConverterError(`Warnings: ${data.warnings.join(" | ")}`)
-      }
-      return data.output || ""
-    } finally {
-      setConverting(false)
-    }
+    notify(null)
+    const { data, error } = await api<{ output: string; warnings: string[] }>("/api/rules/convert", {
+      method: "POST",
+      body: {
+        direction,
+        input: inputText,
+        title: ruleTitle || undefined,
+        aptId: selectedApt || undefined,
+        phaseId: selectedPhase || undefined,
+      },
+    })
+    if (!data) notify({ tone: "error", text: error })
+    else if (data.warnings.length > 0) notify({ tone: "warn", text: data.warnings.join(" ") })
+    setConverting(false)
+    return data?.output ?? null
   }
 
   async function convertWorkbench(direction: "sigma-to-elk" | "elk-to-sigma") {
     const input = direction === "sigma-to-elk" ? sigmaRule : elkQuery
-    const out = await runConversion(direction, input)
+    const out = await runConversion(direction, input, setConverterNotice)
     if (out !== null) {
       if (direction === "sigma-to-elk") setElkQuery(out)
       else setSigmaRule(out)
@@ -159,13 +97,13 @@ export function AutoRuleUpdateTab() {
 
   async function convertManualRule() {
     if (ruleInputType === "sigma") {
-      const out = await runConversion("sigma-to-elk", manualSigmaRule)
+      const out = await runConversion("sigma-to-elk", manualSigmaRule, setRuleNotice)
       if (out !== null) {
         setManualRule(out)
         setRuleInputType("elk")
       }
     } else {
-      const out = await runConversion("elk-to-sigma", manualRule)
+      const out = await runConversion("elk-to-sigma", manualRule, setRuleNotice)
       if (out !== null) {
         setManualSigmaRule(out)
         setRuleInputType("sigma")
@@ -175,164 +113,91 @@ export function AutoRuleUpdateTab() {
 
   async function handleSubmit() {
     setSubmittingRule(true)
-    setRuleMessage(null)
-    try {
-      const query = ruleInputType === "elk" ? manualRule : manualSigmaRule
-      const res = await fetch("/api/rules", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title: ruleTitle.trim() || undefined,
-          format: ruleInputType,
-          query,
-          aptId: selectedApt || undefined,
-          phaseId: selectedPhase || undefined,
-        }),
-      })
-      const data = (await res.json()) as {
-        error?: string
-        details?: string[]
-        rule?: StoredRule
-      }
-      if (!res.ok) {
-        setRuleMessage({
-          type: "err",
-          text: `${data.error || "Validation failed"}${data.details?.length ? `: ${data.details.join("; ")}` : ""}`,
-        })
-      } else {
-        setRuleMessage({
-          type: "ok",
-          text: `Rule "${data.rule?.title}" validated & deployed (${data.rule?.id}).`,
-        })
-        setRuleTitle("")
-        setManualRule("")
-        setManualSigmaRule("")
-        setSelectedApt("")
-        setSelectedPhase("")
-        await loadState()
-      }
-    } finally {
-      setSubmittingRule(false)
+    setRuleNotice(null)
+    const { data, error } = await api<{ rule: StoredRule; warnings: string[] }>("/api/rules", {
+      method: "POST",
+      body: {
+        title: ruleTitle.trim() || undefined,
+        format: ruleInputType,
+        query: ruleInputType === "elk" ? manualRule : manualSigmaRule,
+        aptId: selectedApt || undefined,
+        phaseId: selectedPhase || undefined,
+        level: selectedLevel || undefined,
+      },
+    })
+    if (!data) {
+      setRuleNotice({ tone: "error", text: error })
+    } else {
+      const added = `"${data.rule.title}" is now active.`
+      setRuleNotice(
+        data.warnings.length > 0
+          ? { tone: "warn", text: `${added} ${data.warnings.join(" ")}` }
+          : { tone: "ok", text: added },
+      )
+      setRuleTitle("")
+      setManualRule("")
+      setManualSigmaRule("")
+      setSelectedApt("")
+      setSelectedPhase("")
+      setSelectedLevel("")
+      await loadState()
     }
+    setSubmittingRule(false)
   }
 
   async function handleFeedbackSubmit() {
-    if (!feedback.trim()) return
     setSubmittingFeedback(true)
-    try {
-      const res = await fetch("/api/feedback", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          verdict,
-          targetType: feedbackTargetRuleId ? "rule" : "general",
-          targetId: feedbackTargetRuleId || undefined,
-          comment: feedback,
-        }),
+    setFeedbackNotice(null)
+    const { data, error } = await api<{ ruleAdjusted?: string }>("/api/feedback", {
+      method: "POST",
+      body: {
+        verdict,
+        targetType: feedbackTargetRuleId ? "rule" : "general",
+        targetId: feedbackTargetRuleId || undefined,
+        comment: feedback,
+      },
+    })
+    if (data) {
+      setFeedback("")
+      setFeedbackNotice({
+        tone: "ok",
+        text: data.ruleAdjusted ? `Feedback saved and "${data.ruleAdjusted}" updated.` : "Feedback saved.",
       })
-      if (res.ok) {
-        setFeedback("")
-        setFeedbackSubmitted(true)
-        setTimeout(() => setFeedbackSubmitted(false), 3000)
-        await loadState()
-      }
-    } finally {
-      setSubmittingFeedback(false)
+      await loadState()
+    } else {
+      setFeedbackNotice({ tone: "error", text: error })
     }
+    setSubmittingFeedback(false)
   }
 
   return (
     <div className="space-y-6">
       {/* Live GitHub Sync & Live Threat Intel Pull */}
-      <div className="grid md:grid-cols-2 gap-6">
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-base">Auto-Sync Sigma Rules from GitHub</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                type="text"
-                value={githubRepo}
-                onChange={(e) => setGithubRepo(e.target.value)}
-                aria-label="GitHub repository"
-                className="h-9 rounded-md border bg-background px-2.5 text-xs font-mono"
-              />
-              <input
-                type="text"
-                value={githubDir}
-                onChange={(e) => setGithubDir(e.target.value)}
-                aria-label="Rules directory"
-                className="h-9 rounded-md border bg-background px-2.5 text-xs font-mono"
-              />
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={syncFromGithub}
-                disabled={syncingGithub}
-                className="inline-flex h-9 items-center rounded-md bg-primary px-3 text-xs text-primary-foreground disabled:opacity-50"
-              >
-                {syncingGithub ? "Fetching & Compiling..." : "Fetch & Compile GitHub Sigma Rules"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowConverter((v) => !v)}
-                className="inline-flex h-9 items-center rounded-md border border-input px-3 text-xs hover:bg-accent"
-              >
-                {showConverter ? "Hide Converter" : "Open Sigma ↔ ELK Compiler"}
-              </button>
-            </div>
-            {syncBanner && <p className="text-xs rounded border bg-muted/40 p-2">{syncBanner}</p>}
-          </CardContent>
-        </Card>
+      <Notice notice={loadError ? { tone: "error", text: loadError } : null} />
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        {state && <SyncCard settings={state.autoSync} lastSyncAt={state.lastGithubSyncAt} onChanged={loadState} />}
 
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-base">Live Threat Intel Enrichment (CISA KEV / Feodo / OTX)</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <button
-              type="button"
-              onClick={pullIntel}
-              disabled={pullingIntel}
-              className="inline-flex h-9 items-center rounded-md border px-3 text-xs hover:bg-accent disabled:opacity-50"
-            >
-              {pullingIntel ? "Pulling Live Feeds..." : "Pull Latest Live Indicators"}
-            </button>
-            {intelBanner && <p className="text-xs rounded border bg-muted/40 p-2">{intelBanner}</p>}
-            <div className="max-h-48 overflow-auto space-y-2 text-xs">
-              {intel.length === 0 ? (
-                <p className="text-muted-foreground">No threat indicators pulled yet. Click above to fetch live CISA KEV & Abuse.ch Feodo feeds.</p>
-              ) : (
-                intel.slice(0, 12).map((item) => (
-                  <div key={item.id} className="rounded border p-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono font-semibold">{item.value}</span>
-                      <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px]">
-                        {item.source} · {item.severity}
-                      </span>
-                    </div>
-                    <div className="text-muted-foreground mt-0.5">{item.title}</div>
-                  </div>
-                ))
-              )}
-            </div>
-          </CardContent>
-        </Card>
+        {state && (
+          <FeedsCard
+            feeds={state.feeds}
+            indicators={state.intelIndicators}
+            lastPullAt={state.lastIntelPullAt}
+            onChanged={loadState}
+          />
+        )}
       </div>
 
       {/* Bidirectional Sigma <-> ELK Compiler Workbench */}
-      {showConverter && (
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-base">Sigma YAML ↔ ELK EQL/KQL Compiler (js-yaml AST)</CardTitle>
+            <CardTitle className="text-base">Convert between Sigma and Elastic</CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
-            <div className="grid md:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label className="text-sm font-medium">Sigma YAML</label>
+                <label className="text-sm font-medium" htmlFor="sigma-input">Sigma YAML</label>
                 <textarea
+                  id="sigma-input"
                   value={sigmaRule}
                   onChange={(e) => setSigmaRule(e.target.value)}
                   className="mt-1 w-full min-h-[210px] rounded-md border border-input bg-background p-3 text-xs font-mono"
@@ -340,29 +205,26 @@ export function AutoRuleUpdateTab() {
                 />
               </div>
               <div>
-                <label className="text-sm font-medium">Compiled ELK Query</label>
+                <label className="text-sm font-medium" htmlFor="elk-input">Elastic query</label>
                 <textarea
+                  id="elk-input"
                   value={elkQuery}
                   onChange={(e) => setElkQuery(e.target.value)}
                   className="mt-1 w-full min-h-[210px] rounded-md border border-input bg-background p-3 text-xs font-mono"
-                  placeholder="Compiled ELK query appears here..."
+                  placeholder="Paste an Elastic query, or compile one from Sigma..."
                 />
               </div>
             </div>
-            {converterError && (
-              <div className="rounded border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs">
-                {converterError}
-              </div>
-            )}
+            <Notice notice={converterNotice} />
             <div className="flex flex-wrap justify-between gap-2">
               <div className="flex gap-2">
                 <button
                   type="button"
                   disabled={converting || !sigmaRule.trim()}
                   onClick={() => convertWorkbench("sigma-to-elk")}
-                  className="inline-flex h-9 items-center rounded-md bg-blue-600 px-3 text-xs text-white hover:bg-blue-700 disabled:opacity-50"
+                  className="inline-flex h-9 items-center rounded-md bg-primary px-3 text-xs text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
                 >
-                  Compile Sigma → ELK
+                  Sigma to Elastic
                 </button>
                 <button
                   type="button"
@@ -370,13 +232,14 @@ export function AutoRuleUpdateTab() {
                   onClick={() => convertWorkbench("elk-to-sigma")}
                   className="inline-flex h-9 items-center rounded-md border px-3 text-xs hover:bg-accent disabled:opacity-50"
                 >
-                  Reverse Compile ELK → Sigma
+                  Elastic to Sigma
                 </button>
               </div>
               <button
                 type="button"
+                disabled={!elkQuery.trim() && !sigmaRule.trim()}
                 onClick={() => {
-                  if (elkQuery) {
+                  if (elkQuery.trim()) {
                     setManualRule(elkQuery)
                     setRuleInputType("elk")
                   } else if (sigmaRule) {
@@ -384,25 +247,25 @@ export function AutoRuleUpdateTab() {
                     setRuleInputType("sigma")
                   }
                 }}
-                className="inline-flex h-9 items-center rounded-md bg-primary px-3 text-xs text-primary-foreground"
+                className="inline-flex h-9 items-center rounded-md border px-3 text-xs hover:bg-accent disabled:opacity-50"
               >
-                Copy to Manual Rule Form
+                Use in the form below
               </button>
             </div>
           </CardContent>
         </Card>
-      )}
 
       {/* Manual Rule Addition & Syntax Validation */}
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-base">Manual Rule Validation & Deployment</CardTitle>
+          <CardTitle className="text-base">Add a rule</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid md:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
             <div>
-              <label className="text-sm font-medium">Rule Title</label>
+              <label className="text-sm font-medium" htmlFor="rule-title">Rule title</label>
               <input
+                id="rule-title"
                 type="text"
                 value={ruleTitle}
                 onChange={(e) => setRuleTitle(e.target.value)}
@@ -411,45 +274,58 @@ export function AutoRuleUpdateTab() {
               />
             </div>
             <div>
-              <label className="text-sm font-medium">Target APT Group</label>
+              <label className="text-sm font-medium" htmlFor="rule-apt">APT group</label>
               <select
+                id="rule-apt"
                 value={selectedApt}
                 onChange={(e) => setSelectedApt(e.target.value)}
                 className="mt-1 h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
               >
-                <option value="">Select APT Group (optional)</option>
-                <option value="apt29">APT29 (Cozy Bear)</option>
-                <option value="apt28">APT28 (Fancy Bear)</option>
-                <option value="apt10">APT10 (Stone Panda)</option>
-                <option value="volt-typhoon">Volt Typhoon</option>
-                <option value="oilrig">OilRig (APT34)</option>
+                <option value="">Not specific to a group</option>
+                {Object.entries(aptIdToName).map(([id, name]) => (
+                  <option key={id} value={id}>
+                    {name}
+                  </option>
+                ))}
               </select>
             </div>
             <div>
-              <label className="text-sm font-medium">Target Phase</label>
+              <label className="text-sm font-medium" htmlFor="rule-phase">Lifecycle phase</label>
               <select
+                id="rule-phase"
                 value={selectedPhase}
                 onChange={(e) => setSelectedPhase(e.target.value)}
                 className="mt-1 h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
               >
-                <option value="">Select Phase (optional)</option>
-                <option value="reconnaissance">Reconnaissance</option>
-                <option value="initial-access">Initial Access</option>
-                <option value="execution">Execution</option>
-                <option value="persistence">Persistence</option>
-                <option value="privilege-escalation">Privilege Escalation</option>
-                <option value="lateral-movement">Lateral Movement</option>
-                <option value="discovery">Discovery</option>
-                <option value="exfiltration">Exfiltration</option>
-                <option value="impact-cleanup">Impact/Clean-up</option>
+                <option value="">Not assigned</option>
+                {phases.map((phase) => (
+                  <option key={phase.id} value={phase.id}>
+                    {phase.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="text-sm font-medium" htmlFor="rule-level">Severity</label>
+              <select
+                id="rule-level"
+                value={selectedLevel || (ruleInputType === "elk" ? "medium" : "")}
+                onChange={(e) => setSelectedLevel(e.target.value)}
+                className="mt-1 h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+              >
+                {ruleInputType === "sigma" && <option value="">From the Sigma rule</option>}
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="critical">Critical</option>
               </select>
             </div>
           </div>
 
           <div>
             <div className="flex items-center justify-between mb-2">
-              <label className="text-sm font-medium">
-                Rule Query ({ruleInputType === "elk" ? "ELK KQL/EQL" : "Sigma YAML"})
+              <label className="text-sm font-medium" htmlFor="rule-query">
+                Rule query
               </label>
               <div className="flex gap-2">
                 <button
@@ -461,7 +337,7 @@ export function AutoRuleUpdateTab() {
                       : "bg-background text-foreground border-input hover:bg-accent"
                   }`}
                 >
-                  ELK KQL
+                  Elastic
                 </button>
                 <button
                   type="button"
@@ -479,6 +355,7 @@ export function AutoRuleUpdateTab() {
 
             {ruleInputType === "elk" ? (
               <textarea
+                id="rule-query"
                 value={manualRule}
                 onChange={(e) => setManualRule(e.target.value)}
                 placeholder='process where process.name == "certutil.exe" and process.command_line : "*-decode*"'
@@ -486,6 +363,7 @@ export function AutoRuleUpdateTab() {
               />
             ) : (
               <textarea
+                id="rule-query"
                 value={manualSigmaRule}
                 onChange={(e) => setManualSigmaRule(e.target.value)}
                 placeholder="Paste valid Sigma YAML here..."
@@ -494,17 +372,7 @@ export function AutoRuleUpdateTab() {
             )}
           </div>
 
-          {ruleMessage && (
-            <div
-              className={`rounded-md border p-3 text-xs ${
-                ruleMessage.type === "ok"
-                  ? "border-green-500/40 bg-green-500/10 text-green-600 dark:text-green-300"
-                  : "border-destructive/40 bg-destructive/10 text-destructive"
-              }`}
-            >
-              {ruleMessage.text}
-            </div>
-          )}
+          <Notice notice={ruleNotice} />
 
           <div className="flex justify-between items-center">
             <button
@@ -513,7 +381,7 @@ export function AutoRuleUpdateTab() {
               disabled={converting || !(ruleInputType === "elk" ? manualRule.trim() : manualSigmaRule.trim())}
               className="inline-flex h-9 items-center rounded-md border border-input px-3 text-xs hover:bg-accent disabled:opacity-50"
             >
-              Convert to {ruleInputType === "elk" ? "Sigma" : "ELK KQL"}
+              Convert to {ruleInputType === "elk" ? "Sigma" : "Elastic"}
             </button>
 
             <button
@@ -522,30 +390,36 @@ export function AutoRuleUpdateTab() {
               disabled={submittingRule || !(ruleInputType === "elk" ? manualRule.trim() : manualSigmaRule.trim())}
               className="inline-flex h-9 items-center rounded-md bg-primary px-4 text-xs text-primary-foreground disabled:opacity-50"
             >
-              {submittingRule ? "Validating & Deploying..." : "Validate & Deploy Rule"}
+              {submittingRule ? "Validating..." : "Validate and activate"}
             </button>
           </div>
         </CardContent>
       </Card>
 
+      {state && <RuleInventory rules={rules} user={user} onChanged={loadState} />}
+
       {/* Persisted Audit Log & Analyst Feedback */}
-      <div className="grid md:grid-cols-2 gap-6">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-base">Persisted Sync & Deployment Log ({rules.length} Total Rules)</CardTitle>
+            <CardTitle className="text-base">Activity log</CardTitle>
           </CardHeader>
           <CardContent>
             <div className="max-h-72 overflow-auto space-y-2 text-xs">
               {syncLog.length === 0 ? (
                 <p className="text-muted-foreground">No activity logged yet.</p>
               ) : (
-                syncLog.slice(0, 20).map((entry) => (
+                syncLog.map((entry) => (
                   <div key={entry.id} className="rounded border p-2">
                     <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                       <span className="uppercase font-mono">{entry.category}</span>
                       <span>{new Date(entry.timestamp).toLocaleString()}</span>
                     </div>
-                    <div className="mt-1">{entry.message}</div>
+                    <div
+                      className={`mt-1 break-words ${entry.status === "error" ? "text-red-300" : entry.status === "warning" ? "text-amber-200" : ""}`}
+                    >
+                      {entry.message}
+                    </div>
                   </div>
                 ))
               )}
@@ -555,33 +429,35 @@ export function AutoRuleUpdateTab() {
 
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-base">Analyst Feedback & Rule Tuning</CardTitle>
+            <CardTitle className="text-base">Feedback and rule tuning</CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="text-xs font-medium">Verdict</label>
+                <label className="text-xs font-medium" htmlFor="fb-verdict">Verdict</label>
                 <select
+                  id="fb-verdict"
                   value={verdict}
                   onChange={(e) => setVerdict(e.target.value as "approve" | "tune" | "discard")}
                   className="mt-1 h-9 w-full rounded-md border bg-background px-2.5 text-xs"
                 >
-                  <option value="approve">Approve (+3% confidence)</option>
-                  <option value="tune">Tune Down (-3% confidence)</option>
-                  <option value="discard">Discard / Deprecate Rule</option>
+                  <option value="approve">Approve: enable, +3 confidence</option>
+                  <option value="tune">Tune down: -3 confidence</option>
+                  <option value="discard">Discard: disable the rule</option>
                 </select>
               </div>
               <div>
-                <label className="text-xs font-medium">Target Rule (optional)</label>
+                <label className="text-xs font-medium" htmlFor="fb-rule">Rule (optional)</label>
                 <select
+                  id="fb-rule"
                   value={feedbackTargetRuleId}
                   onChange={(e) => setFeedbackTargetRuleId(e.target.value)}
                   className="mt-1 h-9 w-full rounded-md border bg-background px-2.5 text-xs"
                 >
-                  <option value="">General Platform Feedback</option>
-                  {rules.slice(0, 30).map((r) => (
+                  <option value="">General feedback</option>
+                  {rules.map((r) => (
                     <option key={r.id} value={r.id}>
-                      {r.title} ({r.status})
+                      {r.title}{r.status === "active" ? "" : " (disabled)"}
                     </option>
                   ))}
                 </select>
@@ -589,17 +465,14 @@ export function AutoRuleUpdateTab() {
             </div>
 
             <textarea
+              aria-label="Feedback"
               className="w-full min-h-[96px] rounded-md border border-input bg-background p-3 text-sm"
               value={feedback}
               onChange={(e) => setFeedback(e.target.value)}
               placeholder="Summarize feedback on synced rules, false positives, or threat indicators..."
             />
 
-            {feedbackSubmitted && (
-              <div className="flex items-center gap-2 p-2.5 bg-green-500/10 border border-green-500/30 rounded-md text-xs text-green-600 dark:text-green-300">
-                Feedback saved and rule tuning applied!
-              </div>
-            )}
+            <Notice notice={feedbackNotice} />
 
             <div className="flex justify-end">
               <button
@@ -608,7 +481,7 @@ export function AutoRuleUpdateTab() {
                 disabled={submittingFeedback || !feedback.trim()}
                 className="inline-flex h-9 items-center rounded-md bg-primary px-4 text-xs text-primary-foreground disabled:opacity-50"
               >
-                {submittingFeedback ? "Saving..." : "Submit Feedback"}
+                {submittingFeedback ? "Saving..." : "Submit feedback"}
               </button>
             </div>
 
