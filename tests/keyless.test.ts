@@ -1,6 +1,6 @@
 import { dataDir } from "./isolated-env"
 import assert from "node:assert/strict"
-import { mkdir, readdir, rm, writeFile } from "node:fs/promises"
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { after, beforeEach, describe, it } from "node:test"
 import { buildIndex, loadBlocklists, matchBlocklists, type Blocklist } from "../lib/blocklists"
@@ -309,6 +309,36 @@ describe("event archive", () => {
     } while (cursor)
     assert.equal(seen.length, 25)
     assert.equal(new Set(seen).size, 25)
+  })
+
+  it("stores an event once, even when a whole log is sent again", async () => {
+    const all = Array.from({ length: 1500 }, (_, i) => ({ ...make(1), id: `PC:Sysmon:${i}` }))
+    for (let i = 0; i < all.length; i += 500) await ingestEvents(all.slice(i, i + 500), { actor })
+    const again = await ingestEvents(all.slice(0, 500), { actor })
+    assert.deepEqual([again.evaluatedEvents, again.duplicateEvents], [0, 500])
+    assert.equal((await readStore()).telemetryTotal, 1500)
+    const lines = (await readFile(path.join(dataDir, "events", "2026-01-02.ndjson"), "utf-8")).trim().split("\n")
+    assert.equal(lines.length, 1500)
+  })
+
+  it("stores an event once when two requests carry it at the same time", async () => {
+    const batch = Array.from({ length: 50 }, (_, i) => ({ ...make(1), id: `p${i}` }))
+    const results = await Promise.all([ingestEvents(batch, { actor }), ingestEvents(batch, { actor })])
+    assert.deepEqual(results.map((r) => r.evaluatedEvents).sort((a, b) => a - b), [0, 50])
+  })
+
+  it("keeps track across more days than it holds in memory", async () => {
+    const days = Array.from({ length: 12 }, (_, i) => ({ ...make(1), id: `d${i}`, timestamp: new Date(Date.now() - i * 86_400_000).toISOString() }))
+    await ingestEvents(days, { actor })
+    await updateStore((s) => void (s.telemetryEvents = []))
+    assert.equal((await ingestEvents(days, { actor })).evaluatedEvents, 0)
+  })
+
+  it("lists an event once when an older version stored it twice", async () => {
+    await ingestEvents([make(1), make(2)], { actor })
+    const file = path.join(dataDir, "events", "2026-01-02.ndjson")
+    await writeFile(file, (await readFile(file, "utf-8")).repeat(2))
+    assert.deepEqual((await searchEvents({})).events.map((e) => e.id), ["e2", "e1"])
   })
 
   it("explains a query it cannot run", async () => {
