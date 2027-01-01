@@ -73,7 +73,7 @@ const SEED_USERS = [
     name: "SOC Analyst",
     role: "analyst",
     env: "SEED_ANALYST_PASSWORD",
-    devPassword: "Sentinel@2026!",
+    devPassword: "Sentinel@2026!", //Overriden by env
   },
   {
     id: "usr-admin-1",
@@ -81,7 +81,7 @@ const SEED_USERS = [
     name: "Lead Threat Hunter",
     role: "admin",
     env: "SEED_ADMIN_PASSWORD",
-    devPassword: "Admin@2026!",
+    devPassword: "Admin@2026!", //Overriden by env
   },
 ] as const
 
