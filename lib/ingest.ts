@@ -2,12 +2,19 @@ import { loadBlocklists, matchBlocklists, type BlocklistIndex } from "./blocklis
 import { aptIdToName, phaseSlugToTitle } from "./data"
 import { evaluateRuleAgainstEvent, intelMatchConfidence, intelMatchRule, matchIntel } from "./detection-engine"
 import { dispatchAlertEmail } from "./email"
-import { archiveEvents } from "./event-log"
+import { archiveEvents, claimNewEvents, releaseEvents } from "./event-log"
 import { explainNewDetections } from "./explainer"
 import { normalizeEvent } from "./normalize"
 import { generateRagExplanation } from "./rag-explainer"
 import { appendSyncLog, readStore, updateStore } from "./store"
-import type { DetectionRecord, EmailOutboxEntry, IntelIndicator, StoredRule, TelemetryEvent } from "./types"
+import type {
+  DetectionRecord,
+  EmailOutboxEntry,
+  IntelIndicator,
+  SentinelStoreData,
+  StoredRule,
+  TelemetryEvent,
+} from "./types"
 
 export const MAX_EVENTS_PER_REQUEST = 500
 /** Recent events are kept so that sequence rules can look back at them. */
@@ -155,9 +162,15 @@ function buildDetection(match: Match, intel: IntelIndicator[]): DetectionRecord 
   }
 }
 
+interface IngestOptions {
+  actor: string
+  emailThreshold?: number
+  collectorId?: string
+}
+
 export async function ingestEvents(
   inputs: unknown[],
-  options: { actor: string; emailThreshold?: number; collectorId?: string },
+  options: IngestOptions,
 ): Promise<IngestResult> {
   const rejected: IngestResult["rejected"] = []
   const normalized: TelemetryEvent[] = []
@@ -169,9 +182,23 @@ export async function ingestEvents(
 
   const snapshot = await readStore()
   const seen = new Set(snapshot.telemetryEvents.map((e) => e.id))
-  const events = normalized
-    .filter((e) => !seen.has(e.id) && seen.add(e.id))
-    .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
+  const events = (await claimNewEvents(normalized.filter((e) => !seen.has(e.id) && seen.add(e.id)))).sort(
+    (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp),
+  )
+  try {
+    return await processEvents(events, snapshot, { rejected, duplicateEvents: normalized.length - events.length }, options)
+  } catch (err) {
+    releaseEvents(events)
+    throw err
+  }
+}
+
+async function processEvents(
+  events: TelemetryEvent[],
+  snapshot: SentinelStoreData,
+  counts: Pick<IngestResult, "rejected" | "duplicateEvents">,
+  options: IngestOptions,
+): Promise<IngestResult> {
 
   const activeRules = snapshot.rules.filter((r) => r.status === "active")
   const { index: blocklists } = await loadBlocklists()
@@ -208,8 +235,7 @@ export async function ingestEvents(
 
   const result: IngestResult = {
     evaluatedEvents: events.length,
-    duplicateEvents: normalized.length - events.length,
-    rejected,
+    ...counts,
     rulesChecked: activeRules.length,
     detectionsTriggered: detections.length,
     repeatedDetections: [...repeats.values()].reduce((sum, count) => sum + count, 0),

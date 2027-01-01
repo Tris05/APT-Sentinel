@@ -63,7 +63,14 @@ function Read-State {
   if (Test-Path -LiteralPath $StateFile) {
     try {
       $saved = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
-      foreach ($property in $saved.PSObject.Properties) { $state[$property.Name] = [long]$property.Value }
+      foreach ($property in $saved.PSObject.Properties) {
+        # Earlier versions saved only the number.
+        $isNumber = $property.Value -is [ValueType]
+        $state[$property.Name] = @{
+          Id   = [long]$(if ($isNumber) { $property.Value } else { $property.Value.Id })
+          Time = $(if ($isNumber) { '' } else { [string]$property.Value.Time })
+        }
+      }
     } catch {
       Write-Warning "Could not read $StateFile. Starting from now."
       $state = @{}
@@ -109,6 +116,21 @@ function Get-Events([string]$Channel, [string]$XPath, [int]$Limit, [switch]$Newe
   }
 }
 
+function Get-Position($Record) {
+  return @{ Id = [long]$Record.RecordId; Time = $Record.TimeCreated.ToUniversalTime().Ticks.ToString() }
+}
+
+# A cleared log can start counting again from 1. A lower number alone is no proof,
+# because Windows can briefly report an older event as the newest. So the event must
+# also be later than the last one sent.
+function Test-Cleared([string]$Channel, $Position) {
+  if (-not $Position.Time) { return $false }
+  $newest = @(Get-Events $Channel '*' 1 -Newest)
+  if ($newest.Count -eq 0 -or $null -eq $newest[0].RecordId -or $null -eq $newest[0].TimeCreated) { return $false }
+  $now = Get-Position $newest[0]
+  return $now.Id -lt $Position.Id -and [long]$now.Time -gt [long]$Position.Time
+}
+
 # Shapes a record like a Winlogbeat document, which the server understands.
 function ConvertTo-Document($Record) {
   $data = [ordered]@{}
@@ -145,16 +167,12 @@ $state = Read-State
 $readable = @()
 foreach ($channel in $Channels) {
   try {
-    $newest = Get-Events $channel.Name '*' 1 -Newest
-    $lastId = if ($newest.Count) { [long]$newest[0].RecordId } else { 0 }
-    # A cleared log starts counting again from 1.
-    if (-not $state.ContainsKey($channel.Name) -or $state[$channel.Name] -gt $lastId) {
-      $start = $lastId
-      if ($state.ContainsKey($channel.Name)) {
-        $start = 0
-      } elseif ($BackfillMinutes -gt 0) {
-        $first = Get-Events $channel.Name "*[System[TimeCreated[timediff(@SystemTime) <= $($BackfillMinutes * 60000)]]]" 1
-        if ($first.Count) { $start = [long]$first[0].RecordId - 1 }
+    $newest = @(Get-Events $channel.Name '*' 1 -Newest)
+    if (-not $state.ContainsKey($channel.Name)) {
+      $start = if ($newest.Count) { Get-Position $newest[0] } else { @{ Id = 0; Time = '' } }
+      if ($BackfillMinutes -gt 0) {
+        $first = @(Get-Events $channel.Name "*[System[TimeCreated[timediff(@SystemTime) <= $($BackfillMinutes * 60000)]]]" 1)
+        if ($first.Count) { $start = @{ Id = [long]$first[0].RecordId - 1; Time = '' } }
       }
       $state[$channel.Name] = $start
     }
@@ -191,18 +209,18 @@ while ($true) {
   $failed = $false
   foreach ($channel in $readable) {
     try {
-      $xpath = "*[System[EventRecordID > $($state[$channel.Name])$(Get-IdFilter $channel.Ids)]]"
+      $xpath = "*[System[EventRecordID > $($state[$channel.Name].Id)$(Get-IdFilter $channel.Ids)]]"
       $records = Get-Events $channel.Name $xpath $ReadLimit
     } catch {
       Write-Status "Could not read $($channel.Name): $($_.Exception.Message)"
       continue
     }
     if ($records.Count -eq 0) {
-      # Clearing a log can restart its numbering, and attackers clear logs to hide.
-      $newest = @(try { Get-Events $channel.Name '*' 1 -Newest } catch { })
-      if ($newest.Count -and [long]$newest[0].RecordId -lt $state[$channel.Name]) {
+      # Attackers clear logs to hide, so what comes after matters.
+      try { $cleared = Test-Cleared $channel.Name $state[$channel.Name] } catch { $cleared = $false }
+      if ($cleared) {
         Write-Status "$($channel.Name) was cleared. Reading it from the start."
-        $state[$channel.Name] = 0
+        $state[$channel.Name] = @{ Id = 0; Time = '' }
         $more = $true
       }
       continue
@@ -232,7 +250,7 @@ while ($true) {
         $offline = $false
         $lastContact = Get-Date
       }
-      $state[$channel.Name] = [long]$batch[-1].RecordId
+      $state[$channel.Name] = Get-Position $batch[-1]
       Save-State $state
     }
     if ($failed) { break }

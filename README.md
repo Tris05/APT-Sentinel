@@ -6,9 +6,15 @@ It is built with Next.js, React, and TypeScript, and stores its data in local fi
 
 - [Features](#features)
 - [Setup](#setup)
-- [Run](#run)
-- [First steps in the app](#first-steps-in-the-app)
-- [Collect Windows logs](#collect-windows-logs)
+  1. [Install the app](#1-install-the-app)
+  2. [Run it and sign in](#2-run-it-and-sign-in)
+  3. [Set up AI explanations with Ollama](#3-set-up-ai-explanations-with-ollama)
+  4. [Install Sysmon](#4-install-sysmon)
+  5. [Collect Windows logs](#5-collect-windows-logs)
+  6. [Send events yourself](#6-send-events-yourself)
+- [Using the app](#using-the-app)
+- [Troubleshooting](#troubleshooting)
+- [Run in production](#run-in-production)
 - [Optional services](#optional-services)
 - [Configuration](#configuration)
 - [API overview](#api-overview)
@@ -40,7 +46,7 @@ It is built with Next.js, React, and TypeScript, and stores its data in local fi
 ### Event collection and search
 
 - PowerShell collector that sends Sysmon, Security, System, PowerShell, and Defender logs from Windows computers.
-- Manual upload of up to 500 events at a time as JSON: Elastic (ECS or Winlogbeat) documents, raw Sysmon records, or the [native format](#send-events-yourself).
+- Manual upload of up to 500 events at a time as JSON: Elastic (ECS or Winlogbeat) documents, raw Sysmon records, or the [native format](#6-send-events-yourself).
 - Search over stored events by words or with a rule query. Events are kept for 14 days by default.
 - Elasticsearch search, with the results checked against your rules.
 
@@ -77,6 +83,10 @@ Each feed can be switched on or off. Check a feed's own terms before using it co
 
 ## Setup
 
+Steps 1 and 2 give you a working app. Steps 3 to 6 are optional: step 3 adds AI explanations, and steps 4 to 6 bring in events.
+
+### 1. Install the app
+
 You need [Node.js](https://nodejs.org) 20 or newer (22 is recommended), and [Git](https://git-scm.com).
 
 1. Get the code and install the packages:
@@ -106,26 +116,159 @@ You need [Node.js](https://nodejs.org) 20 or newer (22 is recommended), and [Git
    - `SEED_ADMIN_PASSWORD` and `SEED_ANALYST_PASSWORD`: passwords for the two accounts created on the first start. Changing them later has no effect, so change the password in the app instead.
    - `SENTINEL_DATA_DIR`: a folder outside OneDrive or Dropbox, if the project is inside one. Otherwise your logs are uploaded and files can be locked while syncing.
 
+   Put your own values only in `.env.local`, which git ignores. `.env.example` is part of the repository, so anything in it becomes public.
+
    If you leave the passwords empty in development, the accounts get the public passwords listed under `SEED_USERS` in `lib/store.ts`, and the app asks you to change them.
 
-## Run
-
-### Development
+### 2. Run it and sign in
 
 ```bash
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) and sign in with one of these accounts:
+Open the address it prints, usually [http://localhost:3000](http://localhost:3000). If another program uses port 3000, the app picks the next free one. Sign in with one of these accounts:
 
 | Account | Email |
 | --- | --- |
 | Administrator | `admin@apt-sentinel.local` |
 | Analyst | `analyst@apt-sentinel.local` |
 
-Press Ctrl+C to stop.
+Then open **Auto Rule Update** and select **Pull latest indicators** to download the threat feeds.
 
-### Production
+Press Ctrl+C to stop the app.
+
+### 3. Set up AI explanations with Ollama
+
+Ollama runs the AI model on your own computer, so no key is needed and no data leaves it.
+
+1. Install [Ollama](https://ollama.com/download) on the computer that runs the app, and start it. On Windows it then starts by itself when you sign in.
+2. Download a model (about 4.7 GB) and check that it is listed:
+
+   ```bash
+   ollama pull llama3
+   ollama list
+   ```
+
+3. If you have more than one model, choose one in `.env.local` and restart the app. Otherwise the first one in the list is used.
+
+   ```
+   OLLAMA_MODEL=llama3
+   ```
+
+4. In **Monitoring Dashboard**, open **Show evidence and notes** on a detection and select **Explain with AI**.
+
+New detections are explained automatically. The first answer can take a minute or more while the model loads.
+
+### 4. Install Sysmon
+
+Sysmon is a Microsoft tool that records programs starting and network connections. Most detection rules need it, because Windows does not record these by default. Do this on each Windows computer you want to watch.
+
+1. Open PowerShell as administrator.
+2. Windows 11 has had Sysmon built in since February 2026. Turn it on:
+
+   ```powershell
+   Enable-WindowsOptionalFeature -Online -FeatureName Sysmon
+   ```
+
+   **Restart the computer**, then open PowerShell as administrator again. Until the restart, `sysmon` may not be recognized.
+
+3. Download a settings file, which decides what is recorded. This one from [SwiftOnSecurity](https://github.com/SwiftOnSecurity/sysmon-config) leaves out a lot of normal activity:
+
+   ```powershell
+   New-Item -ItemType Directory -Force C:\Sysmon
+   Invoke-WebRequest https://raw.githubusercontent.com/SwiftOnSecurity/sysmon-config/master/sysmonconfig-export.xml -OutFile C:\Sysmon\sysmonconfig.xml
+   ```
+
+4. Start Sysmon. `-accepteula` accepts Microsoft's licence. Sysmon keeps running after a restart.
+
+   ```powershell
+   sysmon -accepteula -i C:\Sysmon\sysmonconfig.xml
+   ```
+
+5. Check that it records events:
+
+   ```powershell
+   Get-WinEvent -LogName "Microsoft-Windows-Sysmon/Operational" -MaxEvents 5
+   ```
+
+If the feature is not available on your version of Windows, download [Sysmon from Sysinternals](https://learn.microsoft.com/sysinternals/downloads/sysmon) instead, skip step 2, and run `.\Sysmon64.exe` in place of `sysmon` from the folder you extracted it to. Do not install both.
+
+To remove Sysmon, run `sysmon -u`.
+
+### 5. Collect Windows logs
+
+1. Sign in as the administrator, open **Event Logs**, enter a name for the computer, and select **Add computer**. Keep the page open, because the token is shown only once.
+2. Download the script from the link on that page to the computer you want to watch.
+3. Open PowerShell as administrator and go to the folder with the script:
+
+   ```powershell
+   cd $HOME\Downloads
+   ```
+
+4. Run the command shown on the page. It looks like this:
+
+   ```powershell
+   $env:APT_SENTINEL_TOKEN = 'your token'; powershell -ExecutionPolicy Bypass -File .\apt-sentinel-collector.ps1 -Server http://localhost:3000
+   ```
+
+   Add `-BackfillMinutes 60` to include the last hour on the first run.
+
+5. In **Event Logs**, select **Search** to see the events.
+
+The script only reads logs. It sends Sysmon, Security, System, PowerShell, and Defender events every 15 seconds until you close it, and catches up after the app was offline. Without administrator rights, it skips the Sysmon and Security logs.
+
+Logs can contain sensitive data such as command lines, so use https when the app is on another computer.
+
+### 6. Send events yourself
+
+Use this to test your setup, or to send events from another system. This sample imitates a Word document starting a hidden PowerShell command, and raises detections:
+
+```json
+{
+  "category": "process",
+  "deviceId": "TEST-PC",
+  "userId": "alice",
+  "processName": "powershell.exe",
+  "parentProcessName": "WINWORD.EXE",
+  "commandLine": "powershell -NoP -EncodedCommand SQBFAFgA",
+  "eventCode": 1
+}
+```
+
+**In the app:** open **Monitoring Dashboard**, select **Ingest telemetry**, and paste one event or a list of them.
+
+**From a script:** send up to 500 events at a time to `POST /api/telemetry/ingest`, with a token from **Event Logs** > **Add computer**:
+
+```powershell
+$token = 'your token'
+$body = @{ events = @(@{ category = 'process'; deviceId = 'TEST-PC'; processName = 'powershell.exe'; parentProcessName = 'WINWORD.EXE'; commandLine = 'powershell -NoP -EncodedCommand SQBFAFgA'; eventCode = 1 }) } | ConvertTo-Json -Depth 5
+Invoke-RestMethod -Method Post http://localhost:3000/api/telemetry/ingest -Headers @{ Authorization = "Bearer $token" } -ContentType 'application/json' -Body $body
+```
+
+Add a `timestamp` such as `2026-01-15T10:30:00.000Z` for events from the past. Without one, the current time is used. Elastic (ECS or Winlogbeat) documents and raw Sysmon records are accepted too.
+
+## Using the app
+
+- **Monitoring Dashboard:** review detections, open the evidence behind each one, and investigate, resolve, or mark it as a false positive.
+- **Event Logs:** search everything received, by words or with a query such as `process where process.name == "powershell.exe"`.
+- **Auto Rule Update:** pull threat feeds, sync Sigma rules, and turn on automatic sync. The schedule only runs while the app is running.
+- **Bell:** see new detections and turn on desktop alerts.
+- **Account:** change your password, and manage accounts as an administrator.
+
+## Troubleshooting
+
+| Problem | What to do |
+| --- | --- |
+| **Event Logs** is empty | Check that the collector window is open and shows `Sent ... events`, then choose a longer time range. Without `-BackfillMinutes`, only new events are sent. |
+| The collector skips Sysmon or Security | Run it as administrator. It looks for Sysmon only when it starts, so restart it after installing Sysmon. |
+| The collector waits for the server | Check that the app is running, and that the port after `-Server` matches the address you open. |
+| The token is not accepted | Add the computer again in **Event Logs** and use the new command. |
+| `sysmon` is not recognized | Restart the computer after turning on the feature. |
+| "No AI model is available" | Start Ollama, check `ollama list`, wait 20 seconds, and refresh the page. |
+| The AI gives an empty answer | Set `OLLAMA_MODEL=llama3`. Models that write out their reasoning first can run out of room. |
+| The build fails with `EINVAL ... readlink` | OneDrive locked an old build file. Delete the `.next` folder and build again. |
+
+## Run in production
 
 1. Generate a secret and set it as `AUTH_SECRET` in `.env.local`. It is required, and must be at least 32 characters long.
 
@@ -144,44 +287,10 @@ If a seed password is empty in production, a random one is generated and printed
 
 To use another port, run `npm run dev -- -p 3001` or `npm start -- -p 3001`.
 
-## First steps in the app
-
-1. In **Auto Rule Update**, select **Pull latest indicators** to download the threat feeds. You can also sync more Sigma rules here, and turn on automatic sync. The schedule only runs while the server is running.
-2. In **Event Logs**, add a computer to [collect its logs](#collect-windows-logs). Or, in **Monitoring Dashboard**, select **Ingest telemetry** to paste events.
-3. In **Monitoring Dashboard**, review the detections and open the evidence behind each one.
-4. Select the bell to see new detections and turn on desktop alerts.
-
-### Send events yourself
-
-Paste events in the dashboard, or send them to `POST /api/telemetry/ingest` as `{ "events": [...] }`:
-
-```json
-{
-  "category": "process",
-  "deviceId": "HOSTNAME",
-  "timestamp": "2026-01-15T10:30:00.000Z",
-  "processName": "example.exe",
-  "parentProcessName": "parent.exe",
-  "commandLine": "example.exe --argument",
-  "eventCode": 1
-}
-```
-
-## Collect Windows logs
-
-1. Sign in as an administrator, open **Event Logs**, and add the computer. Its token is shown only once.
-2. Download the script to that computer.
-3. Open PowerShell in the folder with the script and run the command shown. Use an administrator window to include the Security log, which holds sign-ins and process creation.
-
-The script only reads logs. It sends new events every 15 seconds until you close it, and catches up after the server was offline. Add `-BackfillMinutes 60` to include the last hour on the first run.
-
-[Sysmon](https://learn.microsoft.com/sysinternals/downloads/sysmon) is optional, but most rules need the process and network details it records. Logs can contain sensitive data such as command lines, so use https when the server is on another computer.
-
 ## Optional services
 
 | Service | How to turn it on |
 | --- | --- |
-| AI explanations with [Ollama](https://ollama.com) | Install Ollama on the server and run `ollama pull llama3`. The app finds it by itself, needs no key, and keeps the data local. |
 | AI explanations with OpenAI | Set `OPENAI_API_KEY`. It is used instead of Ollama, and detection details are sent to OpenAI. |
 | Email alerts | Set `SMTP_HOST`, the other `SMTP_` settings, and `ALERT_EMAIL_TO`. |
 | Elasticsearch search | Set `ELASTICSEARCH_URL` and an API key, or a username and password. |
